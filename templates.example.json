@@ -1,0 +1,13 @@
+{
+  "_comment": "Copy to templates.json after Meta approval. Names, languages and parameters must match the approved templates exactly. Allowed parameter sources: alert_reference, alert_time, glucose_value. A level/role with no entry is skipped with TEMPLATE_NOT_CONFIGURED.",
+  "LOW_L2": {
+    "PATIENT": {"name": "REPLACE_with_approved_name", "language": "en", "body_parameters": ["alert_reference"]},
+    "DOCTOR":  {"name": "REPLACE_with_approved_name", "language": "en", "body_parameters": ["alert_reference"]},
+    "DHA":     {"name": "REPLACE_with_approved_name", "language": "en", "body_parameters": ["alert_reference"]}
+  },
+  "VERY_HIGH": {
+    "PATIENT": {"name": "REPLACE_with_approved_name", "language": "en", "body_parameters": ["alert_reference"]},
+    "DOCTOR":  {"name": "REPLACE_with_approved_name", "language": "en", "body_parameters": ["alert_reference"]},
+    "DHA":     {"name": "REPLACE_with_approved_name", "language": "en", "body_parameters": ["alert_reference"]}
+  }
+}

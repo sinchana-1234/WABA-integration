@@ -1,0 +1,302 @@
+# Glixify WhatsApp Alert Notification Service
+
+Sends Glixify's existing Very Low / Very High glucose alerts over WhatsApp, separately to the
+patient, the patient's current doctor and current DHA, through Meta's WhatsApp Cloud API directly.
+WhatsApp is a supplementary channel: it never replaces CGM alarms, the Glixify app or emergency care.
+
+**Current state:** everything except the alert-source adapter is built. Sending to WhatsApp is
+switched off (dry run). See [Status](#status) for exactly what is implemented, tested and pending.
+
+---
+
+## What runs
+
+| Process | Command | Job |
+| --- | --- | --- |
+| API | `uvicorn app.main:app --port 8000` | Meta webhooks (`/webhooks/whatsapp`), `/health`, `/ops/summary` |
+| Alert fetcher | `python -m app.workers.alert_fetcher` | Reads new Glixify alerts, creates one job per recipient |
+| Notification worker | `python -m app.workers.notification_worker` | Re-checks each job, sends (or dry-runs), records the result |
+
+- Glixify MySQL is read with a read-only user, and every connection is also switched to read-only mode.
+  The service never writes to Glixify.
+- The service's own records (checkpoint, jobs, statuses, opt-outs, audit trail) live in their own schema,
+  `whatsapp_notify`, inside Glixify's existing PostgreSQL database. The service never reads or writes any
+  other schema there, and its migration history is kept inside its own schema. No separate service database
+  or PostgreSQL instance is needed.
+
+## Project layout
+
+```
+glixify-whatsapp-notifications/
+├── app/
+│   ├── main.py                    FastAPI app (webhooks, health, operations)
+│   ├── config.py                  settings from environment / .env
+│   ├── database.py                service schema in PostgreSQL + read-only Glixify MySQL connections
+│   ├── domain.py                  job states, skip reasons, roles
+│   ├── models.py                  the service's own tables
+│   ├── wiring.py                  builds services from settings
+│   ├── integrations/
+│   │   ├── alert_source.py        alert-source contract (adapter PENDING)
+│   │   ├── glixify_directory.py   read-only queries: people, care team, consent
+│   │   └── whatsapp_client.py     Meta Cloud API client
+│   ├── services/                  alert processor, recipients/consent, sender, webhook statuses, templates, phone, audit
+│   ├── workers/                   alert_fetcher.py, notification_worker.py, runner.py
+│   └── api/                       webhooks.py, ops.py
+├── migrations/                    Alembic (one migration: 0001)
+├── tests/                         96 automated tests
+├── .env.example                   all settings, with placeholders only
+├── templates.example.json         template mapping, to fill after Meta approval
+├── requirements.txt, requirements-dev.txt
+├── Dockerfile, docker-compose.yml
+└── alembic.ini
+```
+
+---
+
+## Windows setup (PowerShell)
+
+### 1. Install prerequisites
+
+- **Python 3.11 or newer** from python.org (tested on 3.13). Tick "Add python.exe to PATH".
+- **PostgreSQL 16** from the EnterpriseDB installer. Note the password you set for the `postgres` user.
+  `psql` is in `C:\Program Files\PostgreSQL\16\bin\` if it is not on your PATH.
+
+### 2. Create a virtual environment and install dependencies
+
+```powershell
+cd glixify-whatsapp-notifications
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements-dev.txt
+```
+
+If PowerShell blocks `Activate.ps1`, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once.
+In Command Prompt, activate with `.venv\Scripts\activate.bat`.
+
+### 3. Prepare your local PostgreSQL
+
+The service needs no database of its own. Locally, it uses a schema inside an existing **local,
+non-production** database: your local copy of Glixify's PostgreSQL database if you have one, otherwise
+the default `postgres` database that every installation has.
+
+```powershell
+# The service schema, inside an existing LOCAL non-production database:
+psql -U postgres -d YOUR_LOCAL_DATABASE -c "CREATE SCHEMA whatsapp_notify;"
+
+# Two separate throwaway databases for the automated tests:
+psql -U postgres -c "CREATE DATABASE wa_test;"             # automated tests only
+psql -U postgres -c "CREATE DATABASE wa_migrate_test;"     # migration test only
+# Mark ONLY the two test databases as disposable (the tests refuse any database without this mark):
+psql -U postgres -c "COMMENT ON DATABASE wa_test IS 'glixify-whatsapp-disposable-test-db';"
+psql -U postgres -c "COMMENT ON DATABASE wa_migrate_test IS 'glixify-whatsapp-disposable-test-db';"
+```
+
+Never put the disposable mark on any other database. Never create the schema in Glixify's QA or production
+databases yourself: see [Deployment](#deployment-to-qa-and-production).
+
+### 4. Configure
+
+```powershell
+Copy-Item .env.example .env
+python -c "import secrets; print(secrets.token_urlsafe(32))"   # paste the output as PHONE_HASH_KEY
+notepad .env
+```
+
+Set at least:
+
+- `DATABASE_URL=postgresql+psycopg://postgres:YOUR_PASSWORD@localhost:5432/YOUR_LOCAL_DATABASE`
+  (the database that holds the `whatsapp_notify` schema; do not add `options` to the URL)
+- `DATABASE_SCHEMA=whatsapp_notify` (the default; `public` is refused)
+- `PHONE_HASH_KEY=<the generated value>`
+- `GLIXIFY_MYSQL_URL=mysql+pymysql://READONLY_USER:PASSWORD@QA_HOST:3306/QA_DATABASE_NAME`
+  (the notification worker needs it for its re-checks)
+
+Leave `WHATSAPP_SENDING_ENABLED=false`. Leave the approval-dependent settings empty until they are approved:
+an empty value means "not set", never a default.
+
+### 5. Run the database migration
+
+```powershell
+alembic upgrade head
+```
+
+This creates the service's six tables, and its own `alembic_version`, inside `whatsapp_notify` only.
+It stops with a message if that schema does not exist; it never creates it. Tables in other schemas,
+including any `alembic_version` of Glixify's own, are never read or changed. To undo it, run
+`alembic downgrade base` (this removes only the service's tables).
+
+To see the SQL without running it (for example for a database administrator to review), run
+`alembic upgrade head --sql`.
+
+### 6. Run the automated tests
+
+The tests drop and recreate tables, so they only run against a database that meets **all** of these:
+
+- its URL is given explicitly (there is no default);
+- its name contains `test`;
+- it carries the disposable mark from step 3;
+- it holds no tables other than this service's own, in any schema.
+
+Otherwise they stop before changing anything. The tests create the `whatsapp_notify` schema inside these
+two test databases themselves, so they exercise the same schema set-up as the application.
+
+```powershell
+$env:TEST_DATABASE_URL = "postgresql+psycopg://postgres:YOUR_PASSWORD@localhost:5432/wa_test"
+$env:TEST_MIGRATION_DATABASE_URL = "postgresql+psycopg://postgres:YOUR_PASSWORD@localhost:5432/wa_migrate_test"
+python -m pytest
+```
+
+Expected result: `96 passed`. Glixify and Meta are replaced by stand-ins inside the tests, so no
+network access or credentials are needed.
+
+In Command Prompt, use `set TEST_DATABASE_URL=...` instead of `$env:...`.
+
+### 7. Run the application
+
+Each process runs in its own terminal, with the virtual environment activated.
+
+```powershell
+uvicorn app.main:app --port 8000           # then open http://localhost:8000/health
+python -m app.workers.notification_worker  # dry run: processes jobs without calling Meta
+python -m app.workers.alert_fetcher        # expected to stop with a message: see below
+```
+
+**The alert fetcher stops on purpose.** It first lists any missing approval-dependent settings. Once
+those are set, it stops with `ALERT_SOURCE='' has no adapter yet`, because the adapter is pending.
+
+### Docker (optional)
+
+Compose starts only the service's processes; it does not start a database. `DATABASE_URL` in `.env`
+points at the existing PostgreSQL. Migrations never run on `up`: run them deliberately with
+`docker compose --profile migrate run --rm migrate`, then `docker compose up --build`.
+The Docker files have not been built or run in testing.
+
+---
+
+## Deployment to QA and production
+
+The service's tables go into Glixify's existing PostgreSQL database, in their own schema. Nothing is created
+there without approval from the Glixify database administrator, who runs the one-time set-up below.
+The automated tests never run in QA or production; their databases exist only on developer machines.
+
+**One-time set-up by the database administrator** (per environment; names are suggestions):
+
+```sql
+CREATE ROLE glixify_wa_app LOGIN;            -- then: \password glixify_wa_app
+GRANT CONNECT ON DATABASE <glixify_postgres_database> TO glixify_wa_app;
+CREATE SCHEMA whatsapp_notify AUTHORIZATION glixify_wa_app;
+```
+
+**Minimum permissions**
+
+| Login | Needs | Must not have |
+| --- | --- | --- |
+| Service login on Glixify PostgreSQL (`glixify_wa_app`) | `CONNECT` on the database; ownership of schema `whatsapp_notify` only (creates its tables during migration, then reads and writes them) | Any privilege on other schemas or on Glixify's tables; superuser |
+| Read-only login on Glixify MySQL | `SELECT` on `users`, `patients_doctors_mapping`, `consent_master`; plus `clinical_alert` only if the MySQL alert source is chosen | Any `INSERT`, `UPDATE`, `DELETE` or schema privilege |
+
+- The service never deletes rows at run time; it only selects, inserts and updates its own tables.
+- On PostgreSQL 14 or older, every login can create tables in `public` unless the administrator has revoked
+  that from `PUBLIC`. The service never does (its connections only see `whatsapp_notify`), but the
+  administrator may want to revoke it anyway.
+- Run the migration as a deliberate deployment step, not automatically: `alembic upgrade head`, after the
+  administrator has reviewed the SQL from `alembic upgrade head --sql`.
+
+---
+
+## QA sending safety: test-recipient allowlist
+
+`WHATSAPP_RESTRICT_TO_TEST_RECIPIENTS=true` is the default. While it is on, only numbers listed in
+`WHATSAPP_TEST_RECIPIENTS` (comma-separated, e.g. `+91XXXXXXXXXX`) can receive messages. An empty
+list means nobody can, and any other recipient is skipped with reason `NOT_A_TEST_RECIPIENT`.
+
+- The list is checked when a job is created and again just before sending.
+- An invalid number in the list stops the worker at start-up.
+- Set it to `false` only for approved production use.
+
+## Workers, leases and concurrency
+
+The intended set-up is **one alert fetcher and one notification worker**. No extra framework is used.
+
+- **Leases:** a job being worked on carries a lease (`JOB_LEASE_SECONDS`, default 120). The lease must be
+  more than twice `WHATSAPP_HTTP_TIMEOUT_SECONDS`, or the worker refuses to start.
+- **Expired leases** are only found after a crash or restart. Recovery then puts the job back in the queue
+  if Meta was not yet called, or marks it `UNKNOWN` if it was. `UNKNOWN` jobs are never resent.
+- **Row locks:** while a job is being checked or its result recorded, its row is locked. Recovery skips
+  locked rows, so a job still being worked on is never reset even if its lease has run out.
+- **Late send results:** if a Meta webhook (sent, delivered, read or failed) arrives before the HTTP result
+  of the send call, the webhook wins. A later timeout or error does not change the status and does not
+  schedule a retry.
+- **The fetcher** saves progress after each page. Unique keys make a re-read or a second fetcher harmless,
+  but one fetcher is intended.
+- **Rate limit:** the send rate limit (`WHATSAPP_MAX_SENDS_PER_SECOND`) applies per worker process.
+
+## Status
+
+### Implemented and covered by automated tests (96 tests, all passing)
+
+| Area | What the tests prove |
+| --- | --- |
+| No history on first start | The first run only records a checkpoint and a baseline. Alerts that existed before it are never processed, even when an adapter re-checks recent alerts |
+| Alert eligibility | Only levels in `ELIGIBLE_ALERT_LEVELS`; blank levels skipped; alerts older than `ALERT_MAX_AGE_MINUTES` recorded but not sent |
+| Duplicate prevention | Re-read, out-of-order and concurrently processed alerts create one set of jobs; concurrent workers never take the same job; repeated webhooks are stored once |
+| Checkpoint | Paging and restart resume after the last processed alert |
+| Recipients | Patient, current doctor and current DHA resolved independently; missing doctor or DHA, inactive users, invalid and shared numbers, and reassignment are each skipped with a recorded reason |
+| Consent | Missing, withdrawn or unconfigured WhatsApp consent, and missing patient disclosure consent, prevent sending. This is checked when the job is created and again just before sending |
+| Opt-out | A STOP reply blocks later messages to that number |
+| Repeat cooldown | Repeat alerts inside `REPEAT_COOLDOWN_MINUTES` are skipped |
+| Dry run | With sending off, jobs end as `DRY_RUN` and Meta is never called. `DRY_RUN` jobs are never sent later, even after sending is enabled |
+| Sending (mocked Meta) | Success; temporary errors retried with backoff and jitter; permanent errors fail; invalid token pauses sending; retry limit; expiry |
+| Unknown outcomes | A timeout after sending becomes `UNKNOWN` and is never resent automatically; a worker that stops after submitting leaves the job `UNKNOWN`; a later Meta webhook carrying the job ID resolves it |
+| Webhooks | Subscription check; HMAC-SHA256 signature on the raw body; other accounts and numbers ignored; statuses only move forward; failure never overrides delivery; unmatched events stored without phone numbers |
+| Read-only Glixify access | Every Glixify query is a SELECT; every Glixify connection is switched to read-only |
+| Migration | `alembic upgrade head` matches the models exactly; `downgrade base` removes everything |
+| Schema isolation | In a database that already has other tables and its own `alembic_version`, migrations create and remove only the service's tables in `whatsapp_notify`; autogenerate proposes no change to tables the service does not own; migrations refuse to run if the schema does not exist |
+| Settings | `.env.example` loads; empty values are treated as not set; an empty required secret is rejected; `DATABASE_SCHEMA` refuses `public`, system schemas and invalid names |
+| Windows time zones | `Asia/Kolkata` resolves with no system time-zone data (supplied by `tzdata`) |
+| Send result vs webhook | A timeout, error or late "accepted" never overrides a sent/delivered/read/failed webhook, and no retry is scheduled |
+| Leases | A job whose lease expired while it is still being checked is not reset by recovery |
+| Test-recipient allowlist | Empty list blocks everyone; only listed numbers are sent to; removal before sending blocks the send |
+| Test-database guard | Missing URL, non-test name, unmarked database and foreign tables are each refused |
+
+### Implemented but not yet tested against real systems
+
+- The five Glixify MySQL queries (people, care team, consent) use the table and column names verified in
+  QA, but have not yet been run against the QA database.
+- The Meta Cloud API client and webhook handling are tested only against mocked Meta responses.
+- The Docker image and Compose file have not been built.
+
+### Pending integration work
+
+| Item | Waits on |
+| --- | --- |
+| Alert-source adapter (`app/integrations/alert_source.py`): Glixify Alerts API or read-only `clinical_alert` | Alerts API details from the Glixify team |
+| Live dry run against Glixify QA data | The adapter |
+| Real sending to Meta test recipients | Meta credentials, approved templates, webhook URL |
+| Values for `ELIGIBLE_ALERT_LEVELS`, `ALERT_MAX_AGE_MINUTES`, `REPEAT_COOLDOWN_MINUTES` | Clinical approval |
+| Values for `WHATSAPP_CONSENT_TYPE`, `PATIENT_DISCLOSURE_CONSENT_TYPE` (consent collected in the app) | Legal approval and a Glixify app change |
+| How a WhatsApp STOP reply reaches Glixify's `consent_master` | Decision by the Glixify team |
+| `whatsapp_notify` schema and service login in Glixify's QA and production PostgreSQL; read-only MySQL logins | Approval and set-up by the Glixify database administrator |
+
+---
+
+## Behaviour worth knowing
+
+- **What `UNKNOWN` means:** Meta was called but no answer arrived. These jobs are never resent automatically.
+  `GET /ops/summary` lists them for a person to review.
+- **Dry run and the cooldown:** dry-run jobs count toward the repeat cooldown. Right after sending is enabled,
+  a repeat alert inside the cooldown of a dry-run job is skipped, exactly as it would be with live sends.
+- **What is never stored:** phone numbers (only the last four digits, plus keyed hashes for opt-outs) and
+  message text.
+- **No real data in this project:** test data is synthetic (fictitious users and numbers that are never
+  contacted), and `.env.example` contains placeholders only.
+
+## Operations
+
+`GET /ops/summary` with header `X-Ops-Key: <OPS_API_KEY>` shows:
+
+- jobs by status and the oldest due job
+- failures in the last 24 hours, by Meta error code
+- `UNKNOWN` jobs needing review
+- missing settings and each source's checkpoint
+
+The endpoint is disabled while `OPS_API_KEY` is empty.

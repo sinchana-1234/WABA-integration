@@ -1,0 +1,31 @@
+# Runs the service's processes only. The service's tables live in their own schema inside the
+# existing Glixify PostgreSQL database (DATABASE_URL / DATABASE_SCHEMA in .env), so no database is started here.
+# Migrations never run automatically: run them deliberately, once per release:
+#   docker compose --profile migrate run --rm migrate
+services:
+  migrate:
+    build: .
+    env_file: .env
+    command: ["alembic", "upgrade", "head"]
+    profiles: ["migrate"]
+
+  api:
+    build: .
+    env_file: .env
+    ports: ["8000:8000"]
+    volumes: ["./templates.json:/srv/templates.json:ro"]
+    restart: unless-stopped
+
+  alert-fetcher:
+    build: .
+    env_file: .env
+    command: ["python", "-m", "app.workers.alert_fetcher"]
+    volumes: ["./templates.json:/srv/templates.json:ro"]
+    restart: unless-stopped
+
+  notification-worker:
+    build: .
+    env_file: .env
+    command: ["python", "-m", "app.workers.notification_worker"]
+    volumes: ["./templates.json:/srv/templates.json:ro"]
+    restart: unless-stopped

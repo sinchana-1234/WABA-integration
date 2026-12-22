@@ -1,0 +1,10 @@
+fastapi==0.168.4
+uvicorn[standard]==0.54.0
+httpx==0.29.0
+SQLAlchemy==2.1.10
+psycopg[binary]==3.3.10
+PyMySQL[rsa]==1.2.4
+alembic==1.20.1
+pydantic-settings==2.16.4
+# Time-zone data for zoneinfo: Windows (and some slim images) have no system copy
+tzdata==2026.6

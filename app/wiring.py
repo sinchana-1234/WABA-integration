@@ -1,0 +1,39 @@
+"""Builds the services from configuration. Tests replace these with their own instances."""
+from functools import lru_cache
+
+from app.config import get_settings
+from app.database import glixify_engine, session_factory
+from app.integrations.glixify_directory import GlixifyDirectory
+from app.integrations.whatsapp_client import WhatsAppClient
+from app.services.alert_processor import AlertProcessor
+from app.services.notification_sender import NotificationSender
+from app.services.recipient_service import RecipientService
+from app.services.status_service import StatusService
+from app.services.template_service import TemplateService
+
+
+@lru_cache
+def recipient_service() -> RecipientService:
+    settings = get_settings()
+    return RecipientService(GlixifyDirectory(glixify_engine(), settings), settings)
+
+
+@lru_cache
+def template_service() -> TemplateService:
+    settings = get_settings()
+    return TemplateService.from_file(settings.templates_file, settings.display_timezone)
+
+
+def alert_processor() -> AlertProcessor:
+    return AlertProcessor(session_factory(), recipient_service(), template_service(), get_settings())
+
+
+def notification_sender() -> NotificationSender:
+    settings = get_settings()
+    client = WhatsAppClient(settings) if settings.whatsapp_sending_enabled else None
+    return NotificationSender(session_factory(), recipient_service(), template_service(), client, settings)
+
+
+@lru_cache
+def status_service() -> StatusService:
+    return StatusService(session_factory(), get_settings())
