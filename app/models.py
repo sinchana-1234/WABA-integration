@@ -17,16 +17,6 @@ class Base(DeclarativeBase):
     pass
 
 
-class AlertSyncState(Base):
-    """Checkpoint per alert source."""
-    __tablename__ = "alert_sync_state"
-
-    source: Mapped[str] = mapped_column(String(20), primary_key=True)
-    cursor: Mapped[str] = mapped_column(String(200))
-    baseline_cursor: Mapped[str] = mapped_column(String(200))  # high-water mark at first start; never changes
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-
-
 class ProcessedAlert(Base):
     """One row per Glixify alert seen; the unique key is what prevents double processing."""
     __tablename__ = "processed_alerts"
@@ -43,6 +33,10 @@ class ProcessedAlert(Base):
     recorded_dha_id: Mapped[int | None] = mapped_column(BigInteger)
     decision: Mapped[str] = mapped_column(String(32))
     first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    # Resubmissions of this alert ID with different details (rejected; the first submission stands).
+    conflict_count: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    last_conflict_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_conflict_fields: Mapped[str | None] = mapped_column(String(100))  # field names only, never values
 
 
 class Notification(Base):

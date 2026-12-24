@@ -1,12 +1,14 @@
-"""Turns new Glixify alerts into notification jobs.
+"""Turns each Glixify alert into notification jobs.
 
 Per alert, one transaction records the alert and creates its jobs, so a crash can
-never leave an alert half-processed. The unique key on (source, source_alert_id)
-makes re-reading an alert harmless.
+never leave an alert half-processed, and the caller is answered only after the
+commit. The unique key on (source, source_alert_id) makes a resubmitted alert
+harmless: an identical one is a duplicate, a different one is a recorded conflict.
 """
 import logging
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from sqlalchemy import exists, select
@@ -14,15 +16,27 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import Settings
-from app.domain import LIVE_STATUSES, AlertDecision, SkipReason, Status
-from app.integrations.alert_source import AlertSource, SourceAlert
-from app.models import AlertSyncState, Notification, ProcessedAlert
+from app.domain import LIVE_STATUSES, AlertDecision, IntakeOutcome, SkipReason, Status
+from app.integrations.alert_source import SourceAlert
+from app.models import Notification, ProcessedAlert
 from app.services.audit import transition, utcnow
 from app.services.phone import last4
 from app.services.recipient_service import Candidate, RecipientService
 from app.services.template_service import TemplateService
 
 log = logging.getLogger(__name__)
+
+SOURCE = "glixify_backend"   # processed_alerts.source for alerts sent by the Glixify backend
+
+# The details that must match when the same alert ID is submitted again.
+_COMPARED = {"patient_user_id": "patient_id", "glucose_level": "glucose_level",
+             "glucose_value": "glucose_value", "alert_created_at": "alert_created_at"}
+
+
+@dataclass(frozen=True)
+class IntakeResult:
+    outcome: IntakeOutcome
+    conflicting_fields: tuple[str, ...] = ()
 
 
 class AlertProcessor:
@@ -38,53 +52,49 @@ class AlertProcessor:
         self._s = settings
         self._now = clock
 
-    def run_once(self, source: AlertSource) -> int:
-        """Process every alert after the checkpoint. Returns how many were new."""
-        with self._sessions.begin() as s:
-            state = s.get(AlertSyncState, source.name)
-            if state is None:
-                # First start: begin after the newest existing alert so history is never sent.
-                mark = source.high_water_mark()
-                s.execute(pg_insert(AlertSyncState).values(source=source.name, cursor=mark, baseline_cursor=mark,
-                                                           updated_at=self._now()).on_conflict_do_nothing())
-                log.info("First start for source %s: checkpoint set to %s, history skipped", source.name, mark)
-                return 0
-            cursor, baseline = state.cursor, state.baseline_cursor
+    def now(self) -> datetime:
+        return self._now()
 
-        new_alerts = 0
-        while True:
-            page = source.fetch_after(cursor, baseline, self._s.alert_page_size)
-            for alert in page.alerts:
-                new_alerts += self.process_alert(source.name, alert)
-            with self._sessions.begin() as s:
-                state = s.get(AlertSyncState, source.name)
-                state.cursor, state.updated_at = page.next_cursor, self._now()
-            moved = page.next_cursor != cursor
-            cursor = page.next_cursor
-            if not page.has_more or not moved:
-                return new_alerts
-
-    def process_alert(self, source_name: str, alert: SourceAlert) -> bool:
+    def process_alert(self, alert: SourceAlert) -> IntakeResult:
         now = self._now()
         decision = self._decide(alert, now)
         with self._sessions.begin() as s:
             inserted_id = s.execute(
                 pg_insert(ProcessedAlert).values(
-                    source=source_name, source_alert_id=alert.source_alert_id, patient_id=alert.patient_id,
+                    source=SOURCE, source_alert_id=alert.source_alert_id, patient_id=alert.patient_id,
                     glucose_level=alert.glucose_level or None, glucose_value=alert.glucose_value,
                     alert_created_at=alert.alert_created_at, recorded_doctor_id=alert.recorded_doctor_id,
                     recorded_dha_id=alert.recorded_dha_id, decision=decision, first_seen_at=now,
                 ).on_conflict_do_nothing(constraint="uq_processed_alert_source_id").returning(ProcessedAlert.id)
             ).scalar_one_or_none()
             if inserted_id is None:
-                return False  # already processed earlier
+                return self._resubmitted(s, alert, now)
             if decision is not AlertDecision.ELIGIBLE:
                 log.info("Alert %s not notified: %s", alert.source_alert_id, decision)
-                return True
+                return IntakeResult(IntakeOutcome.ACCEPTED)
             expires_at = alert.alert_created_at + timedelta(minutes=self._s.alert_max_age_minutes)
             for candidate in self._recipients.candidates(alert.patient_id):
                 self._create_job(s, inserted_id, alert, candidate, now, expires_at)
-        return True
+        return IntakeResult(IntakeOutcome.ACCEPTED)
+
+    def _resubmitted(self, s: Session, alert: SourceAlert, now: datetime) -> IntakeResult:
+        """The alert ID is already stored: identical details are a duplicate; different ones are
+        rejected and counted, and the first submission stands."""
+        stored = s.scalars(select(ProcessedAlert).where(
+            ProcessedAlert.source == SOURCE, ProcessedAlert.source_alert_id == alert.source_alert_id,
+        ).with_for_update()).one()
+        received = {"patient_id": alert.patient_id, "glucose_level": alert.glucose_level or None,
+                    "glucose_value": alert.glucose_value, "alert_created_at": alert.alert_created_at}
+        differing = tuple(name for name, column in _COMPARED.items()
+                          if getattr(stored, column) != received[column])
+        if not differing:
+            return IntakeResult(IntakeOutcome.DUPLICATE)
+        stored.conflict_count += 1
+        stored.last_conflict_at = now
+        stored.last_conflict_fields = ",".join(differing)
+        log.warning("Alert %s resubmitted with different %s; rejected, first submission kept",
+                    alert.source_alert_id, ", ".join(differing))
+        return IntakeResult(IntakeOutcome.CONFLICT, differing)
 
     def _decide(self, alert: SourceAlert, now: datetime) -> AlertDecision:
         if not alert.glucose_level:

@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.config import Settings, get_settings
 from app.database import session_factory
 from app.domain import Status
-from app.models import AlertSyncState, Notification
+from app.models import Notification, ProcessedAlert
 from app.services.audit import utcnow
 
 router = APIRouter()
@@ -39,13 +39,12 @@ def summary(x_ops_key: str = Header(default=""), settings: Settings = Depends(ge
             select(Notification.last_error_code, func.count())
             .where(Notification.status == Status.FAILED, Notification.failed_at >= now - timedelta(days=1))
             .group_by(Notification.last_error_code)).all())
-        checkpoints = {row.source: {"cursor": row.cursor, "updated_at": row.updated_at.isoformat()}
-                       for row in s.scalars(select(AlertSyncState))}
+        conflicting_alerts = s.scalar(select(func.count()).where(ProcessedAlert.conflict_count > 0))
     return {
         "sending_enabled": settings.whatsapp_sending_enabled,
         "restricted_to_test_recipients": settings.whatsapp_restrict_to_test_recipients,
         "missing_settings": {
-            "alerts": settings.missing_alert_settings(),
+            "alert_intake": settings.missing_intake_settings(),
             "sending": settings.missing_sending_settings(),
             "webhooks": settings.missing_webhook_settings(),
         },
@@ -53,5 +52,5 @@ def summary(x_ops_key: str = Header(default=""), settings: Settings = Depends(ge
         "oldest_due_pending_seconds": (now - oldest_pending).total_seconds() if oldest_pending else None,
         "unknown_needing_review": unknown_for_review,
         "failures_last_24h_by_error_code": {str(k): v for k, v in failures_24h.items()},
-        "checkpoints": checkpoints,
+        "alerts_resubmitted_with_different_details": conflicting_alerts,
     }

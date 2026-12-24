@@ -43,10 +43,9 @@ class Settings(BaseSettings):
     glixify_role_dha_id: int = 3          # "Health Coach" in Glixify
     glixify_active_user_status: int = 1
 
-    # --- Alert source (adapter chosen once the Alerts API details are known) ---
-    alert_source: str = ""                # e.g. "mysql" or "api"
-    alert_poll_seconds: int = 30
-    alert_page_size: int = 200
+    # --- Alert intake: the Glixify backend sends each alert to POST /api/v1/glucose-alerts ---
+    alert_api_key: str = ""               # shared secret (Bearer token); empty = endpoint disabled
+    alert_clock_skew_seconds: int = 300   # alerts timestamped further in the future are rejected
 
     # --- Pending clinical / business / legal approval: no defaults ---
     eligible_alert_levels: str = ""       # comma-separated Glixify glucose_level values
@@ -113,7 +112,7 @@ class Settings(BaseSettings):
         return {word.upper() for word in _csv(self.opt_out_keywords)}
 
     def missing_alert_settings(self) -> list[str]:
-        """Settings the alert fetcher cannot run without."""
+        """Settings alert processing cannot run without."""
         missing = []
         if not self.glixify_mysql_url:
             missing.append("GLIXIFY_MYSQL_URL")
@@ -124,6 +123,10 @@ class Settings(BaseSettings):
         if self.repeat_cooldown_minutes is None:
             missing.append("REPEAT_COOLDOWN_MINUTES")
         return missing
+
+    def missing_intake_settings(self) -> list[str]:
+        """Settings POST /api/v1/glucose-alerts cannot work without."""
+        return ([] if self.alert_api_key else ["ALERT_API_KEY"]) + self.missing_alert_settings()
 
     def missing_sending_settings(self) -> list[str]:
         """Settings real sending cannot run without (checked only when sending is enabled)."""

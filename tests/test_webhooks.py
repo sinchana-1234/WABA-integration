@@ -17,7 +17,7 @@ from app.services.notification_sender import NotificationSender
 from app.services.recipient_service import RecipientService
 from app.services.status_service import StatusService
 from app.wiring import status_service
-from tests.conftest import PATIENT, FakeSource, alert, make_settings
+from tests.conftest import PATIENT, alert, make_settings
 from tests.test_notification_sender import FakeClient
 
 
@@ -34,11 +34,7 @@ def api(sessions, clock):
 def sent_jobs(sessions, recipients, templates, clock):
     """Three jobs accepted by (mocked) Meta as wamid.1, wamid.2, wamid.3."""
     settings = make_settings(whatsapp_sending_enabled=True)
-    processor = AlertProcessor(sessions, recipients, templates, settings, clock)
-    source = FakeSource()
-    processor.run_once(source)
-    source.alerts.append(alert(1, clock))
-    processor.run_once(source)
+    AlertProcessor(sessions, recipients, templates, settings, clock).process_alert(alert(1, clock))
     NotificationSender(sessions, recipients, templates, FakeClient(), settings, clock, sleep=lambda _: None).run_once()
     with sessions() as s:
         return {n.wamid: n.id for n in s.scalars(select(Notification))}
@@ -118,11 +114,7 @@ def test_failed_before_delivery_marks_job_failed(api, sessions, sent_jobs):
 
 def test_unknown_outcome_is_resolved_by_callback_data(api, sessions, recipients, templates, clock):
     settings = make_settings(whatsapp_sending_enabled=True)
-    processor = AlertProcessor(sessions, recipients, templates, settings, clock)
-    source = FakeSource()
-    processor.run_once(source)
-    source.alerts.append(alert(7, clock))
-    processor.run_once(source)
+    AlertProcessor(sessions, recipients, templates, settings, clock).process_alert(alert(7, clock))
     client = FakeClient(*[SendOutcome("unknown", detail="no response")] * 3)
     NotificationSender(sessions, recipients, templates, client, settings, clock, sleep=lambda _: None).run_once()
     job_id = client.calls[0][3]

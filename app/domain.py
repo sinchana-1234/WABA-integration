@@ -15,6 +15,13 @@ class AlertDecision(StrEnum):
     EXPIRED = "EXPIRED"
 
 
+class IntakeOutcome(StrEnum):
+    """What happened to one alert submitted by the Glixify backend."""
+    ACCEPTED = "accepted"      # stored for the first time
+    DUPLICATE = "duplicate"    # same alert ID already stored with identical details
+    CONFLICT = "conflict"      # same alert ID already stored with different details; rejected
+
+
 class Status(StrEnum):
     PENDING = "PENDING"          # job created, waiting (or waiting to retry)
     IN_PROGRESS = "IN_PROGRESS"  # claimed by a worker, checks running

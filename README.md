@@ -4,8 +4,9 @@ Sends Glixify's existing Very Low / Very High glucose alerts over WhatsApp, sepa
 patient, the patient's current doctor and current DHA, through Meta's WhatsApp Cloud API directly.
 WhatsApp is a supplementary channel: it never replaces CGM alarms, the Glixify app or emergency care.
 
-**Current state:** everything except the alert-source adapter is built. Sending to WhatsApp is
-switched off (dry run). See [Status](#status) for exactly what is implemented, tested and pending.
+**Current state:** built and covered by automated tests. The Glixify Java backend sends each alert to
+`POST /api/v1/glucose-alerts`; the payload fields are awaiting the Java team's confirmation. Sending to
+WhatsApp is switched off (dry run). See [Status](#status) for exactly what is implemented, tested and pending.
 
 ---
 
@@ -13,13 +14,15 @@ switched off (dry run). See [Status](#status) for exactly what is implemented, t
 
 | Process | Command | Job |
 | --- | --- | --- |
-| API | `uvicorn app.main:app --port 8000` | Meta webhooks (`/webhooks/whatsapp`), `/health`, `/ops/summary` |
-| Alert fetcher | `python -m app.workers.alert_fetcher` | Reads new Glixify alerts, creates one job per recipient |
+| API | `uvicorn app.main:app --port 8000` | Alert intake from the Glixify backend (`POST /api/v1/glucose-alerts`), Meta webhooks (`/webhooks/whatsapp`), `/health`, `/ops/summary` |
 | Notification worker | `python -m app.workers.notification_worker` | Re-checks each job, sends (or dry-runs), records the result |
+
+- The Glixify backend has already detected and classified each alert. The service never polls for alerts
+  and never recalculates glucose thresholds.
 
 - Glixify MySQL is read with a read-only user, and every connection is also switched to read-only mode.
   The service never writes to Glixify.
-- The service's own records (checkpoint, jobs, statuses, opt-outs, audit trail) live in their own schema,
+- The service's own records (received alerts, jobs, statuses, opt-outs, audit trail) live in their own schema,
   `whatsapp_notify`, inside Glixify's existing PostgreSQL database. The service never reads or writes any
   other schema there, and its migration history is kept inside its own schema. No separate service database
   or PostgreSQL instance is needed.
@@ -29,21 +32,21 @@ switched off (dry run). See [Status](#status) for exactly what is implemented, t
 ```
 glixify-whatsapp-notifications/
 ├── app/
-│   ├── main.py                    FastAPI app (webhooks, health, operations)
+│   ├── main.py                    FastAPI app (alert intake, webhooks, health, operations)
 │   ├── config.py                  settings from environment / .env
 │   ├── database.py                service schema in PostgreSQL + read-only Glixify MySQL connections
 │   ├── domain.py                  job states, skip reasons, roles
 │   ├── models.py                  the service's own tables
 │   ├── wiring.py                  builds services from settings
 │   ├── integrations/
-│   │   ├── alert_source.py        alert-source contract (adapter PENDING)
+│   │   ├── alert_source.py        the alert as received from the Glixify backend
 │   │   ├── glixify_directory.py   read-only queries: people, care team, consent
 │   │   └── whatsapp_client.py     Meta Cloud API client
 │   ├── services/                  alert processor, recipients/consent, sender, webhook statuses, templates, phone, audit
-│   ├── workers/                   alert_fetcher.py, notification_worker.py, runner.py
-│   └── api/                       webhooks.py, ops.py
+│   ├── workers/                   notification_worker.py, runner.py
+│   └── api/                       alerts.py (alert intake), webhooks.py, ops.py
 ├── migrations/                    Alembic (one migration: 0001)
-├── tests/                         96 automated tests
+├── tests/                         116 automated tests
 ├── .env.example                   all settings, with placeholders only
 ├── templates.example.json         template mapping, to fill after Meta approval
 ├── requirements.txt, requirements-dev.txt
@@ -109,7 +112,8 @@ Set at least:
 - `DATABASE_SCHEMA=whatsapp_notify` (the default; `public` is refused)
 - `PHONE_HASH_KEY=<the generated value>`
 - `GLIXIFY_MYSQL_URL=mysql+pymysql://READONLY_USER:PASSWORD@QA_HOST:3306/QA_DATABASE_NAME`
-  (the notification worker needs it for its re-checks)
+  (alert intake and the notification worker need it to find recipients and re-check them)
+- `ALERT_API_KEY=<a second generated value>` (the key the Glixify backend sends; empty = intake disabled)
 
 Leave `WHATSAPP_SENDING_ENABLED=false`. Leave the approval-dependent settings empty until they are approved:
 an empty value means "not set", never a default.
@@ -146,7 +150,7 @@ $env:TEST_MIGRATION_DATABASE_URL = "postgresql+psycopg://postgres:YOUR_PASSWORD@
 python -m pytest
 ```
 
-Expected result: `96 passed`. Glixify and Meta are replaced by stand-ins inside the tests, so no
+Expected result: `116 passed`. Glixify and Meta are replaced by stand-ins inside the tests, so no
 network access or credentials are needed.
 
 In Command Prompt, use `set TEST_DATABASE_URL=...` instead of `$env:...`.
@@ -158,11 +162,11 @@ Each process runs in its own terminal, with the virtual environment activated.
 ```powershell
 uvicorn app.main:app --port 8000           # then open http://localhost:8000/health
 python -m app.workers.notification_worker  # dry run: processes jobs without calling Meta
-python -m app.workers.alert_fetcher        # expected to stop with a message: see below
 ```
 
-**The alert fetcher stops on purpose.** It first lists any missing approval-dependent settings. Once
-those are set, it stops with `ALERT_SOURCE='' has no adapter yet`, because the adapter is pending.
+**Alert intake answers `503` until it is ready.** It needs `ALERT_API_KEY`, `GLIXIFY_MYSQL_URL` and the
+approval-dependent settings `ELIGIBLE_ALERT_LEVELS`, `ALERT_MAX_AGE_MINUTES` and `REPEAT_COOLDOWN_MINUTES`.
+The API logs what is missing at start-up, and `GET /ops/summary` lists it under `alert_intake`.
 
 ### Docker (optional)
 
@@ -192,7 +196,7 @@ CREATE SCHEMA whatsapp_notify AUTHORIZATION glixify_wa_app;
 | Login | Needs | Must not have |
 | --- | --- | --- |
 | Service login on Glixify PostgreSQL (`glixify_wa_app`) | `CONNECT` on the database; ownership of schema `whatsapp_notify` only (creates its tables during migration, then reads and writes them) | Any privilege on other schemas or on Glixify's tables; superuser |
-| Read-only login on Glixify MySQL | `SELECT` on `users`, `patients_doctors_mapping`, `consent_master`; plus `clinical_alert` only if the MySQL alert source is chosen | Any `INSERT`, `UPDATE`, `DELETE` or schema privilege |
+| Read-only login on Glixify MySQL | `SELECT` on `users`, `patients_doctors_mapping`, `consent_master` | Any `INSERT`, `UPDATE`, `DELETE` or schema privilege |
 
 - The service never deletes rows at run time; it only selects, inserts and updates its own tables.
 - On PostgreSQL 14 or older, every login can create tables in `public` unless the administrator has revoked
@@ -215,7 +219,7 @@ list means nobody can, and any other recipient is skipped with reason `NOT_A_TES
 
 ## Workers, leases and concurrency
 
-The intended set-up is **one alert fetcher and one notification worker**. No extra framework is used.
+The intended set-up is **one API process and one notification worker**. No extra framework is used.
 
 - **Leases:** a job being worked on carries a lease (`JOB_LEASE_SECONDS`, default 120). The lease must be
   more than twice `WHATSAPP_HTTP_TIMEOUT_SECONDS`, or the worker refuses to start.
@@ -226,20 +230,20 @@ The intended set-up is **one alert fetcher and one notification worker**. No ext
 - **Late send results:** if a Meta webhook (sent, delivered, read or failed) arrives before the HTTP result
   of the send call, the webhook wins. A later timeout or error does not change the status and does not
   schedule a retry.
-- **The fetcher** saves progress after each page. Unique keys make a re-read or a second fetcher harmless,
-  but one fetcher is intended.
+- **Alert intake** can run in several API processes: the unique alert ID makes concurrent submissions of the
+  same alert create one set of jobs.
 - **Rate limit:** the send rate limit (`WHATSAPP_MAX_SENDS_PER_SECOND`) applies per worker process.
 
 ## Status
 
-### Implemented and covered by automated tests (96 tests, all passing)
+### Implemented and covered by automated tests (116 tests, all passing)
 
 | Area | What the tests prove |
 | --- | --- |
-| No history on first start | The first run only records a checkpoint and a baseline. Alerts that existed before it are never processed, even when an adapter re-checks recent alerts |
+| Alert intake API | Key required (checked before the body); invalid requests (missing fields, wrong types, no time-zone offset, future time) rejected with nothing stored; `202` only after the alert and its jobs are committed; `503` and nothing stored when settings are missing or a database fails, then a retry with the same ID succeeds |
+| Identical and conflicting resubmissions | Same ID and details returns `200 duplicate` (the same moment in another time-zone offset counts as identical); same ID with different details returns `409` naming the fields, keeps the first submission, counts the conflict and shows it in `/ops/summary` |
 | Alert eligibility | Only levels in `ELIGIBLE_ALERT_LEVELS`; blank levels skipped; alerts older than `ALERT_MAX_AGE_MINUTES` recorded but not sent |
-| Duplicate prevention | Re-read, out-of-order and concurrently processed alerts create one set of jobs; concurrent workers never take the same job; repeated webhooks are stored once |
-| Checkpoint | Paging and restart resume after the last processed alert |
+| Duplicate prevention | Resubmitted, out-of-order and concurrently submitted alerts create one set of jobs; concurrent workers never take the same job; repeated webhooks are stored once |
 | Recipients | Patient, current doctor and current DHA resolved independently; missing doctor or DHA, inactive users, invalid and shared numbers, and reassignment are each skipped with a recorded reason |
 | Consent | Missing, withdrawn or unconfigured WhatsApp consent, and missing patient disclosure consent, prevent sending. This is checked when the job is created and again just before sending |
 | Opt-out | A STOP reply blocks later messages to that number |
@@ -261,7 +265,8 @@ The intended set-up is **one alert fetcher and one notification worker**. No ext
 ### Implemented but not yet tested against real systems
 
 - The five Glixify MySQL queries (people, care team, consent) use the table and column names verified in
-  QA, but have not yet been run against the QA database.
+  QA, but have not yet been run against a copy of the QA database.
+- Alert intake has been called over HTTP against a real migrated schema, but not yet by the Glixify Java backend.
 - The Meta Cloud API client and webhook handling are tested only against mocked Meta responses.
 - The Docker image and Compose file have not been built.
 
@@ -269,8 +274,8 @@ The intended set-up is **one alert fetcher and one notification worker**. No ext
 
 | Item | Waits on |
 | --- | --- |
-| Alert-source adapter (`app/integrations/alert_source.py`): Glixify Alerts API or read-only `clinical_alert` | Alerts API details from the Glixify team |
-| Live dry run against Glixify QA data | The adapter |
+| Confirmation of the intake payload (alert ID, classification values, alert time and time zone, unit) and of the Java retry behaviour | Glixify Java team (see the alert intake API spec) |
+| Local end-to-end dry run against restored copies of the Glixify databases | The database backups |
 | Real sending to Meta test recipients | Meta credentials, approved templates, webhook URL |
 | Values for `ELIGIBLE_ALERT_LEVELS`, `ALERT_MAX_AGE_MINUTES`, `REPEAT_COOLDOWN_MINUTES` | Clinical approval |
 | Values for `WHATSAPP_CONSENT_TYPE`, `PATIENT_DISCLOSURE_CONSENT_TYPE` (consent collected in the app) | Legal approval and a Glixify app change |
@@ -297,6 +302,6 @@ The intended set-up is **one alert fetcher and one notification worker**. No ext
 - jobs by status and the oldest due job
 - failures in the last 24 hours, by Meta error code
 - `UNKNOWN` jobs needing review
-- missing settings and each source's checkpoint
+- missing settings, and how many alert IDs were resubmitted with different details
 
 The endpoint is disabled while `OPS_API_KEY` is empty.

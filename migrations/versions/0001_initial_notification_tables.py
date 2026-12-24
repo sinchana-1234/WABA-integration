@@ -15,13 +15,6 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.create_table('alert_sync_state',
-    sa.Column('source', sa.String(length=20), nullable=False),
-    sa.Column('cursor', sa.String(length=200), nullable=False),
-    sa.Column('baseline_cursor', sa.String(length=200), nullable=False),
-    sa.Column('updated_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=False),
-    sa.PrimaryKeyConstraint('source')
-    )
     op.create_table('processed_alerts',
     sa.Column('id', sa.BigInteger(), autoincrement=True, nullable=False),
     sa.Column('source', sa.String(length=20), nullable=False),
@@ -34,6 +27,9 @@ def upgrade() -> None:
     sa.Column('recorded_dha_id', sa.BigInteger(), nullable=True),
     sa.Column('decision', sa.String(length=32), nullable=False),
     sa.Column('first_seen_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=False),
+    sa.Column('conflict_count', sa.Integer(), server_default=sa.text('0'), nullable=False),
+    sa.Column('last_conflict_at', sa.DateTime(timezone=True), nullable=True),
+    sa.Column('last_conflict_fields', sa.String(length=100), nullable=True),
     sa.PrimaryKeyConstraint('id'),
     sa.UniqueConstraint('source', 'source_alert_id', name='uq_processed_alert_source_id')
     )
@@ -121,4 +117,3 @@ def downgrade() -> None:
     op.drop_table('whatsapp_notifications')
     op.drop_table('whatsapp_opt_outs')
     op.drop_table('processed_alerts')
-    op.drop_table('alert_sync_state')

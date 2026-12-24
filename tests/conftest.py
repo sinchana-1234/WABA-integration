@@ -8,7 +8,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.config import Settings
 from app.database import make_service_engine
-from app.integrations.alert_source import AlertPage, SourceAlert
+from app.integrations.alert_source import SourceAlert
 from app.integrations.glixify_directory import ConsentRecord, Person
 from app.models import Base
 from app.services.recipient_service import RecipientService
@@ -122,25 +122,6 @@ class FakeDirectory:
 
     def get_consent(self, user_id, consent_type):
         return self.consents.get((user_id, consent_type))
-
-
-class FakeSource:
-    """Follows the adapter contract, including re-checking the last `overlap` ids."""
-    name = "fake"
-
-    def __init__(self, alerts=(), overlap=0):
-        self.alerts = list(alerts)
-        self.overlap = overlap
-
-    def high_water_mark(self):
-        return str(max((int(a.source_alert_id) for a in self.alerts), default=0))
-
-    def fetch_after(self, cursor, baseline, limit):
-        floor = max(int(cursor) - self.overlap, int(baseline))   # never at or before the baseline
-        items = sorted((a for a in self.alerts if int(a.source_alert_id) > floor),
-                       key=lambda a: int(a.source_alert_id))[:limit]
-        next_cursor = str(max([int(cursor)] + [int(a.source_alert_id) for a in items]))
-        return AlertPage(items, next_cursor, has_more=len(items) == limit)
 
 
 ALL_TEMPLATES = {

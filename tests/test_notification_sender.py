@@ -9,7 +9,7 @@ from app.integrations.whatsapp_client import SendOutcome
 from app.models import Notification
 from app.services.alert_processor import AlertProcessor
 from app.services.notification_sender import NotificationSender
-from tests.conftest import DOCTOR, PATIENT, WA_CONSENT, FakeSource, alert, make_settings
+from tests.conftest import DOCTOR, PATIENT, WA_CONSENT, alert, make_settings
 
 
 class FakeClient:
@@ -27,10 +27,7 @@ class FakeClient:
 
 def enqueue(sessions, recipients, templates, clock, alert_id=1, **settings_overrides):
     processor = AlertProcessor(sessions, recipients, templates, make_settings(**settings_overrides), clock)
-    source = FakeSource()
-    processor.run_once(source)
-    source.alerts.append(alert(alert_id, clock))
-    processor.run_once(source)
+    processor.process_alert(alert(alert_id, clock))
 
 
 def sender_for(sessions, recipients, templates, clock, client=None, **overrides):

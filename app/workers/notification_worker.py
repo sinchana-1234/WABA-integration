@@ -1,4 +1,4 @@
-"""Worker 2: sends (or dry-runs) due notification jobs. Several copies can run safely."""
+"""The notification worker: sends (or dry-runs) due notification jobs. Several copies can run safely."""
 import logging
 import sys
 

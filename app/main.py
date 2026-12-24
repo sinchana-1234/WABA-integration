@@ -1,7 +1,6 @@
-"""FastAPI application: Meta webhooks, health and operations endpoints.
+"""FastAPI application: alert intake from the Glixify backend, Meta webhooks, health and operations.
 
-The two background workers run as separate processes:
-    python -m app.workers.alert_fetcher
+The notification worker runs as a separate process:
     python -m app.workers.notification_worker
 """
 import logging
@@ -9,7 +8,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from app.api import ops, webhooks
+from app.api import alerts, ops, webhooks
 from app.config import get_settings
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -17,12 +16,15 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    missing = get_settings().missing_webhook_settings()
-    if missing:
-        logging.getLogger(__name__).warning("Webhooks are not ready; missing: %s", ", ".join(missing))
+    settings, log = get_settings(), logging.getLogger(__name__)
+    if missing := settings.missing_intake_settings():
+        log.warning("Alert intake is not ready; missing: %s", ", ".join(missing))
+    if missing := settings.missing_webhook_settings():
+        log.warning("Webhooks are not ready; missing: %s", ", ".join(missing))
     yield
 
 
 app = FastAPI(title="Glixify WhatsApp Alert Notification Service", lifespan=lifespan)
+app.include_router(alerts.router)
 app.include_router(webhooks.router)
 app.include_router(ops.router)

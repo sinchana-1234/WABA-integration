@@ -1,12 +1,14 @@
 import threading
+from dataclasses import replace
+from datetime import timedelta, timezone
 
 from sqlalchemy import func, select
 
-from app.domain import AlertDecision, Status
-from app.models import AlertSyncState, Notification, NotificationEvent, ProcessedAlert
+from app.domain import AlertDecision, IntakeOutcome, Status
+from app.models import Notification, NotificationEvent, ProcessedAlert
 from app.services.alert_processor import AlertProcessor
-from tests.conftest import DHA, DISCLOSURE, DOCTOR, PATIENT, WA_CONSENT, FakeSource, alert, make_settings
 from app.services.recipient_service import RecipientService
+from tests.conftest import DHA, DISCLOSURE, DOCTOR, PATIENT, WA_CONSENT, alert, make_settings
 
 
 def make_processor(sessions, recipients, templates, clock, settings=None):
@@ -18,94 +20,78 @@ def jobs(sessions):
         return {(n.recipient_role, n.recipient_user_id): n for n in s.scalars(select(Notification))}
 
 
-def start(processor, source):
-    """First run only stores the high-water mark."""
-    assert processor.run_once(source) == 0
-
-
-def test_first_start_never_processes_history(sessions, recipients, templates, clock):
-    source = FakeSource([alert(1, clock), alert(2, clock)])
-    processor = make_processor(sessions, recipients, templates, clock)
-    start(processor, source)
+def count(sessions, model):
     with sessions() as s:
-        assert s.get(AlertSyncState, "fake").cursor == "2"
-        assert s.scalar(select(func.count()).select_from(ProcessedAlert)) == 0
-    assert processor.run_once(source) == 0  # nothing new
+        return s.scalar(select(func.count()).select_from(model))
 
 
 def test_eligible_alert_creates_three_independent_jobs(sessions, recipients, templates, clock):
-    source = FakeSource()
     processor = make_processor(sessions, recipients, templates, clock)
-    start(processor, source)
-    source.alerts.append(alert(10, clock))
-    assert processor.run_once(source) == 1
+    assert processor.process_alert(alert(10, clock)).outcome is IntakeOutcome.ACCEPTED
     created = jobs(sessions)
     assert set(created) == {("PATIENT", PATIENT), ("DOCTOR", DOCTOR), ("DHA", DHA)}
     assert all(n.status == Status.PENDING for n in created.values())
     assert created[("PATIENT", PATIENT)].phone_last4 == "0100"
     assert created[("DOCTOR", DOCTOR)].disclosure_reference == f"consent_master:{PATIENT * 10}"
-    with sessions() as s:
-        assert s.scalar(select(func.count()).select_from(NotificationEvent)) == 3  # audit trail
-        assert s.get(AlertSyncState, "fake").cursor == "10"
+    assert count(sessions, NotificationEvent) == 3  # audit trail
 
 
 def test_only_configured_levels_are_eligible(sessions, recipients, templates, clock):
-    source = FakeSource()
     processor = make_processor(sessions, recipients, templates, clock)
-    start(processor, source)
-    source.alerts += [alert(11, clock, level="LOW_L1"), alert(12, clock, level="HIGH"),
-                      alert(13, clock, level=None), alert(14, clock, level="VERY_HIGH")]
-    processor.run_once(source)
+    for alert_id, level in [(11, "LOW_L1"), (12, "HIGH"), (13, None), (14, "VERY_HIGH")]:
+        processor.process_alert(alert(alert_id, clock, level=level))
     with sessions() as s:
         decisions = dict(s.execute(select(ProcessedAlert.source_alert_id, ProcessedAlert.decision)).all())
-        assert decisions == {"11": AlertDecision.LEVEL_NOT_ELIGIBLE, "12": AlertDecision.LEVEL_NOT_ELIGIBLE,
-                             "13": AlertDecision.LEVEL_MISSING, "14": AlertDecision.ELIGIBLE}
-        assert s.scalar(select(func.count()).select_from(Notification)) == 3
+    assert decisions == {"11": AlertDecision.LEVEL_NOT_ELIGIBLE, "12": AlertDecision.LEVEL_NOT_ELIGIBLE,
+                         "13": AlertDecision.LEVEL_MISSING, "14": AlertDecision.ELIGIBLE}
+    assert count(sessions, Notification) == 3
 
 
 def test_old_alert_is_recorded_as_expired_without_jobs(sessions, recipients, templates, clock):
-    source = FakeSource()
     processor = make_processor(sessions, recipients, templates, clock)
-    start(processor, source)
-    source.alerts.append(alert(20, clock, minutes_ago=45))  # max age is 30 minutes
-    processor.run_once(source)
+    processor.process_alert(alert(20, clock, minutes_ago=45))  # max age is 30 minutes
     with sessions() as s:
         assert s.scalar(select(ProcessedAlert.decision)) == AlertDecision.EXPIRED
-        assert s.scalar(select(func.count()).select_from(Notification)) == 0
+    assert count(sessions, Notification) == 0
 
 
-def test_reread_and_out_of_order_alerts_are_processed_once(sessions, recipients, templates, clock):
-    source = FakeSource()
+def test_identical_resubmission_is_a_duplicate(sessions, recipients, templates, clock):
     processor = make_processor(sessions, recipients, templates, clock)
-    start(processor, source)
-    source.alerts.append(alert(30, clock))
-    processor.run_once(source)
-    # Same alert delivered again by an overlapping read, plus a late-arriving lower id.
-    assert processor.process_alert("fake", alert(30, clock)) is False
-    assert processor.process_alert("fake", alert(29, clock, level="VERY_HIGH")) is True
+    first = alert(30, clock)
+    assert processor.process_alert(first).outcome is IntakeOutcome.ACCEPTED
+    assert processor.process_alert(first).outcome is IntakeOutcome.DUPLICATE
+    # The same moment written with another time-zone offset is the same alert time.
+    ist = timezone(timedelta(hours=5, minutes=30))
+    same_moment = replace(first, alert_created_at=first.alert_created_at.astimezone(ist))
+    assert processor.process_alert(same_moment).outcome is IntakeOutcome.DUPLICATE
+    assert count(sessions, ProcessedAlert) == 1 and count(sessions, Notification) == 3
+
+
+def test_resubmission_with_different_details_is_rejected_and_recorded(sessions, recipients, templates, clock):
+    processor = make_processor(sessions, recipients, templates, clock)
+    processor.process_alert(alert(31, clock))
+    result = processor.process_alert(alert(31, clock, patient=PATIENT + 1, level="VERY_HIGH"))
+    assert result.outcome is IntakeOutcome.CONFLICT
+    assert result.conflicting_fields == ("patient_user_id", "glucose_level")
+    later = processor.process_alert(alert(31, clock, minutes_ago=2))
+    assert later.conflicting_fields == ("alert_created_at",)
     with sessions() as s:
-        assert s.scalar(select(func.count()).select_from(ProcessedAlert)) == 2
-        assert s.scalar(select(func.count()).select_from(Notification)) == 6
+        stored = s.scalar(select(ProcessedAlert))
+    assert (stored.patient_id, stored.glucose_level) == (PATIENT, "LOW_L2")   # the first submission stands
+    assert (stored.conflict_count, stored.last_conflict_fields) == (2, "alert_created_at")
+    assert count(sessions, Notification) == 3                                 # nothing queued for conflicts
 
 
-def test_restart_continues_from_checkpoint_with_paging(sessions, recipients, templates, clock):
-    source = FakeSource()
-    settings = make_settings(alert_page_size=2, repeat_cooldown_minutes=0)
-    make_processor(sessions, recipients, templates, clock, settings).run_once(source)
-    source.alerts += [alert(i, clock) for i in range(41, 46)]
-    assert make_processor(sessions, recipients, templates, clock, settings).run_once(source) == 5
-    source.alerts.append(alert(46, clock))
-    # A new processor instance (e.g. after a restart) resumes after alert 45.
-    assert make_processor(sessions, recipients, templates, clock, settings).run_once(source) == 1
+def test_alerts_arriving_out_of_order_are_each_processed_once(sessions, recipients, templates, clock):
+    processor = make_processor(sessions, recipients, templates, clock)
+    processor.process_alert(alert(40, clock))
+    processor.process_alert(alert(39, clock, level="VERY_HIGH"))   # a lower ID arriving later
+    assert count(sessions, ProcessedAlert) == 2 and count(sessions, Notification) == 6
 
 
 def test_missing_assignments_are_recorded_and_do_not_block_patient(sessions, directory, recipients, templates, clock):
     directory.team[PATIENT] = set()
-    source = FakeSource()
-    processor = make_processor(sessions, recipients, templates, clock)
-    start(processor, source)
-    source.alerts.append(alert(50, clock))
-    processor.run_once(source)
+    make_processor(sessions, recipients, templates, clock).process_alert(alert(50, clock))
     created = jobs(sessions)
     assert created[("PATIENT", PATIENT)].status == Status.PENDING
     assert created[("DOCTOR", None)].skip_reason == "NO_CURRENT_DOCTOR"
@@ -116,11 +102,7 @@ def test_recipient_problems_are_skipped_with_reasons(sessions, directory, recipi
     directory.add(DOCTOR, 2, "+919800000200", status=0)            # inactive doctor
     directory.add(DHA, 3, "9800000300")                              # no country code
     directory.consent(PATIENT, WA_CONSENT, withdrawn=True)           # patient withdrew
-    source = FakeSource()
-    processor = make_processor(sessions, recipients, templates, clock)
-    start(processor, source)
-    source.alerts.append(alert(60, clock))
-    processor.run_once(source)
+    make_processor(sessions, recipients, templates, clock).process_alert(alert(60, clock))
     reasons = {k: n.skip_reason for k, n in jobs(sessions).items()}
     assert reasons == {("PATIENT", PATIENT): "CONSENT_WITHDRAWN", ("DOCTOR", DOCTOR): "INACTIVE_USER",
                        ("DHA", DHA): "INVALID_PHONE"}
@@ -129,12 +111,8 @@ def test_recipient_problems_are_skipped_with_reasons(sessions, directory, recipi
 def test_shared_number_missing_consent_and_disclosure(sessions, directory, recipients, templates, clock):
     directory.add(999, 1, "+919800000100")          # another active user with the patient's number
     del directory.consents[(DOCTOR, WA_CONSENT)]
-    source = FakeSource()
-    processor = make_processor(sessions, recipients, templates, clock)
-    start(processor, source)
-    source.alerts.append(alert(70, clock))
     del directory.consents[(PATIENT, DISCLOSURE)]
-    processor.run_once(source)
+    make_processor(sessions, recipients, templates, clock).process_alert(alert(70, clock))
     reasons = {k: n.skip_reason for k, n in jobs(sessions).items()}
     assert reasons == {("PATIENT", PATIENT): "SHARED_PHONE", ("DOCTOR", DOCTOR): "NO_CONSENT",
                        ("DHA", DHA): "NO_DISCLOSURE_AUTHORIZATION"}
@@ -143,10 +121,7 @@ def test_shared_number_missing_consent_and_disclosure(sessions, directory, recip
 def test_unconfigured_consent_means_nobody_is_messaged(sessions, directory, templates, clock):
     settings = make_settings(whatsapp_consent_type="", patient_disclosure_consent_type="")
     processor = make_processor(sessions, RecipientService(directory, settings), templates, clock, settings)
-    source = FakeSource()
-    start(processor, source)
-    source.alerts.append(alert(80, clock))
-    processor.run_once(source)
+    processor.process_alert(alert(80, clock))
     assert {n.skip_reason for n in jobs(sessions).values()} == {"CONSENT_NOT_CONFIGURED"}
 
 
@@ -154,27 +129,18 @@ def test_missing_template_is_a_skip_reason(sessions, recipients, clock):
     from app.services.template_service import TemplateService
     only_patient = TemplateService.from_dict(
         {"LOW_L2": {"PATIENT": {"name": "low_patient", "language": "en"}}}, "Asia/Kolkata")
-    processor = make_processor(sessions, recipients, only_patient, clock)
-    source = FakeSource()
-    start(processor, source)
-    source.alerts.append(alert(90, clock))
-    processor.run_once(source)
+    make_processor(sessions, recipients, only_patient, clock).process_alert(alert(90, clock))
     reasons = {k[0]: n.skip_reason for k, n in jobs(sessions).items()}
     assert reasons == {"PATIENT": None, "DOCTOR": "TEMPLATE_NOT_CONFIGURED", "DHA": "TEMPLATE_NOT_CONFIGURED"}
 
 
 def test_repeat_alerts_within_cooldown_are_skipped(sessions, recipients, templates, clock):
     processor = make_processor(sessions, recipients, templates, clock)
-    source = FakeSource()
-    start(processor, source)
-    source.alerts.append(alert(100, clock))
-    processor.run_once(source)
+    processor.process_alert(alert(100, clock))
     clock.advance(minutes=20)
-    source.alerts.append(alert(101, clock))          # still low 20 minutes later
-    processor.run_once(source)
+    processor.process_alert(alert(101, clock))          # still low 20 minutes later
     clock.advance(minutes=50)
-    source.alerts.append(alert(102, clock))          # 70 minutes after the first
-    processor.run_once(source)
+    processor.process_alert(alert(102, clock))          # 70 minutes after the first
     with sessions() as s:
         rows = s.execute(select(ProcessedAlert.source_alert_id, Notification.status, Notification.skip_reason)
                          .join(Notification)).all()
@@ -189,40 +155,23 @@ def test_reassignment_uses_current_care_team(sessions, directory, recipients, te
     directory.add(201, 2, "+919800000201")
     directory.consent(201, WA_CONSENT)
     directory.team[PATIENT] = {201, DHA}            # doctor changed from 200 to 201
-    processor = make_processor(sessions, recipients, templates, clock)
-    source = FakeSource()
-    start(processor, source)
-    source.alerts.append(alert(110, clock))
-    processor.run_once(source)
+    make_processor(sessions, recipients, templates, clock).process_alert(alert(110, clock))
     assert ("DOCTOR", 201) in jobs(sessions) and ("DOCTOR", DOCTOR) not in jobs(sessions)
 
 
-def test_concurrent_processing_of_the_same_alert_creates_one_set_of_jobs(sessions, recipients, templates, clock):
+def test_concurrent_submissions_of_the_same_alert_create_one_set_of_jobs(sessions, recipients, templates, clock):
     processor = make_processor(sessions, recipients, templates, clock)
     barrier = threading.Barrier(4)
-    results = []
+    outcomes = []
 
     def worker():
         barrier.wait()
-        results.append(processor.process_alert("fake", alert(120, clock)))
+        outcomes.append(processor.process_alert(alert(120, clock)).outcome)
 
     threads = [threading.Thread(target=worker) for _ in range(4)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
-    assert sorted(results) == [False, False, False, True]
-    with sessions() as s:
-        assert s.scalar(select(func.count()).select_from(Notification)) == 3
-
-
-def test_rechecking_recent_alerts_never_reaches_history(sessions, recipients, templates, clock):
-    # Five recent alerts exist before the service's first start; the adapter re-checks the last 3 ids.
-    source = FakeSource([alert(i, clock) for i in range(1, 6)], overlap=3)
-    processor = make_processor(sessions, recipients, templates, clock)
-    start(processor, source)
-    source.alerts.append(alert(6, clock))
-    assert processor.run_once(source) == 1
-    with sessions() as s:
-        assert s.scalars(select(ProcessedAlert.source_alert_id)).all() == ["6"]
-        assert s.get(AlertSyncState, "fake").baseline_cursor == "5"
+    assert sorted(outcomes) == sorted([IntakeOutcome.ACCEPTED] + [IntakeOutcome.DUPLICATE] * 3)
+    assert count(sessions, Notification) == 3
