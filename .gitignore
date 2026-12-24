@@ -1,5 +1,6 @@
 .env
-templates.json
+/templates.json
+/campaign_templates.json
 __pycache__/
 *.pyc
 .pytest_cache/

@@ -4,8 +4,13 @@ from functools import lru_cache
 from app.config import get_settings
 from app.database import glixify_engine, session_factory
 from app.integrations.glixify_directory import GlixifyDirectory
+from app.integrations.user_directory import UserDirectory
 from app.integrations.whatsapp_client import WhatsAppClient
 from app.services.alert_processor import AlertProcessor
+from app.services.campaign_sender import CampaignSender
+from app.services.campaign_service import CampaignService
+from app.services.campaign_templates import CampaignTemplates
+from app.services.marketing_eligibility import MarketingEligibility
 from app.services.notification_sender import NotificationSender
 from app.services.recipient_service import RecipientService
 from app.services.status_service import StatusService
@@ -37,3 +42,25 @@ def notification_sender() -> NotificationSender:
 @lru_cache
 def status_service() -> StatusService:
     return StatusService(session_factory(), get_settings())
+
+
+@lru_cache
+def campaign_templates() -> CampaignTemplates:
+    return CampaignTemplates.from_file(get_settings().campaign_templates_file)
+
+
+@lru_cache
+def campaign_service() -> CampaignService:
+    settings = get_settings()
+    if not settings.glixify_mysql_url:
+        raise ValueError("GLIXIFY_MYSQL_URL is not set")
+    users = UserDirectory(glixify_engine(), settings)
+    client = WhatsAppClient(settings) if settings.whatsapp_sending_enabled else None  # test sends only
+    return CampaignService(session_factory(), users, MarketingEligibility(users, settings),
+                           campaign_templates(), client, settings)
+
+
+def campaign_sender() -> CampaignSender:
+    settings = get_settings()
+    client = WhatsAppClient(settings) if settings.whatsapp_sending_enabled else None
+    return CampaignSender(session_factory(), campaign_service(), client, settings)

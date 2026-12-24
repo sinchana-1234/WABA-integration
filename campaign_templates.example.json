@@ -1,0 +1,15 @@
+{
+  "_comment": "Copy to campaign_templates.json after Meta approves a Marketing template, then restart the API and the campaign worker. Everything must match the approved template exactly.",
+  "templates": [
+    {
+      "name": "REPLACE_with_approved_name",
+      "language": "en",
+      "body_text": "Get {{discount}} off your Glixify plan. Use code {{coupon_code}} before {{expiry_date}}.",
+      "named_parameters": true,
+      "body_parameters": ["discount", "coupon_code", "expiry_date"],
+      "header": null,
+      "stop_button_index": 0,
+      "coupon_button_index": 1
+    }
+  ]
+}

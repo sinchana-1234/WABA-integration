@@ -13,7 +13,9 @@ services:
     build: .
     env_file: .env
     ports: ["8000:8000"]
-    volumes: ["./templates.json:/srv/templates.json:ro"]
+    volumes:
+      - ./templates.json:/srv/templates.json:ro
+      - ./campaign_templates.json:/srv/campaign_templates.json:ro
     restart: unless-stopped
 
   notification-worker:
@@ -21,4 +23,13 @@ services:
     env_file: .env
     command: ["python", "-m", "app.workers.notification_worker"]
     volumes: ["./templates.json:/srv/templates.json:ro"]
+    restart: unless-stopped
+
+  # Only when campaigns are used: docker compose --profile campaigns up
+  campaign-worker:
+    build: .
+    env_file: .env
+    command: ["python", "-m", "app.workers.campaign_worker"]
+    volumes: ["./campaign_templates.json:/srv/campaign_templates.json:ro"]
+    profiles: ["campaigns"]
     restart: unless-stopped

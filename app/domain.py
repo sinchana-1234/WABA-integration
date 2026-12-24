@@ -55,6 +55,19 @@ class SkipReason(StrEnum):
     NO_DISCLOSURE_AUTHORIZATION = "NO_DISCLOSURE_AUTHORIZATION"
     TEMPLATE_NOT_CONFIGURED = "TEMPLATE_NOT_CONFIGURED"
     COOLDOWN = "COOLDOWN"
+    # Campaigns only
+    OFFERS_OPTED_OUT = "OFFERS_OPTED_OUT"      # stopped offers; alerts still allowed
+    RECENT_OFFER = "RECENT_OFFER"              # received another offer too recently
+    CAMPAIGN_CANCELLED = "CAMPAIGN_CANCELLED"
+
+
+class CampaignStatus(StrEnum):
+    DRAFT = "DRAFT"
+    SCHEDULED = "SCHEDULED"
+    RUNNING = "RUNNING"
+    PAUSED = "PAUSED"
+    COMPLETED = "COMPLETED"
+    CANCELLED = "CANCELLED"
 
 
 # States in which a message may already be on its way to, or with, the recipient.

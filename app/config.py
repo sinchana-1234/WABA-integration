@@ -4,6 +4,7 @@ Values that depend on clinical, business or legal approval have no defaults on
 purpose: until they are set, the service records alerts but sends nothing.
 """
 import re
+from dataclasses import dataclass
 from functools import lru_cache
 
 from pydantic import field_validator
@@ -23,6 +24,14 @@ def validate_schema_name(value: str) -> str:
 
 def _csv(value: str) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
+
+
+@dataclass(frozen=True)
+class CampaignOperator:
+    """A person allowed to use the campaign API, identified by their own key."""
+    user_id: int
+    role: str      # CREATOR or APPROVER
+    key: str
 
 
 class Settings(BaseSettings):
@@ -82,6 +91,19 @@ class Settings(BaseSettings):
     auth_failure_pause_seconds: int = 300
     unknown_review_minutes: int = 30
 
+    # --- Marketing campaigns (never affect alert sending) ---
+    # Who may use the campaign API: comma-separated "<Glixify admin id>:<CREATOR|APPROVER>:<key>".
+    # Empty = the campaign API answers 503 (disabled).
+    campaign_operators: str = ""
+    marketing_consent_type: str = ""      # consent_master.consent_type for offers; no default
+    campaign_templates_file: str = "campaign_templates.json"
+    campaign_phone_number_id: str = ""    # empty = the same number as alerts
+    campaign_max_sends_per_second: float = 5.0
+    campaign_expiry_hours: int = 24       # unsent messages are dropped this long after the start
+    campaign_max_recipients: int = 1000
+    campaign_min_days_between_offers: int = 0   # 0 = no limit per person
+    marketing_opt_out_keywords: str = "STOP OFFERS"   # typed replies that stop offers only
+
     # --- Privacy and operations ---
     phone_hash_key: str                   # secret used to store opted-out numbers as hashes
     opt_out_keywords: str = "STOP,UNSUBSCRIBE"
@@ -110,6 +132,43 @@ class Settings(BaseSettings):
     @property
     def opt_out_words(self) -> set[str]:
         return {word.upper() for word in _csv(self.opt_out_keywords)}
+
+    @property
+    def marketing_opt_out_words(self) -> set[str]:
+        return {word.upper() for word in _csv(self.marketing_opt_out_keywords)}
+
+    @property
+    def campaign_sender_id(self) -> str:
+        return self.campaign_phone_number_id or self.whatsapp_phone_number_id
+
+    @property
+    def own_phone_number_ids(self) -> set[str]:
+        """Our WhatsApp numbers: webhooks for any other number are ignored."""
+        return {i for i in (self.whatsapp_phone_number_id, self.campaign_phone_number_id) if i}
+
+    def operators(self) -> list[CampaignOperator]:
+        """Parsed CAMPAIGN_OPERATORS. Raises ValueError (never showing a key) if badly written."""
+        result = []
+        for number, entry in enumerate(_csv(self.campaign_operators), start=1):
+            parts = entry.split(":", 2)
+            if len(parts) != 3 or not parts[0].isdigit() or parts[1] not in ("CREATOR", "APPROVER"):
+                raise ValueError(f"CAMPAIGN_OPERATORS entry {number} must be <id>:<CREATOR|APPROVER>:<key>")
+            if len(parts[2]) < 24:
+                raise ValueError(f"CAMPAIGN_OPERATORS entry {number}: the key must have 24 or more characters")
+            result.append(CampaignOperator(int(parts[0]), parts[1], parts[2]))
+        if len({o.user_id for o in result}) != len(result) or len({o.key for o in result}) != len(result):
+            raise ValueError("CAMPAIGN_OPERATORS: every person needs their own id and their own key")
+        return result
+
+    def missing_campaign_sending_settings(self) -> list[str]:
+        """Settings real campaign sending cannot run without (checked only when sending is enabled)."""
+        required = {
+            "META_GRAPH_API_VERSION": self.meta_graph_api_version,
+            "WHATSAPP_ACCESS_TOKEN": self.whatsapp_access_token,
+            "CAMPAIGN_PHONE_NUMBER_ID or WHATSAPP_PHONE_NUMBER_ID": self.campaign_sender_id,
+            "MARKETING_CONSENT_TYPE": self.marketing_consent_type,
+        }
+        return [name for name, value in required.items() if not value]
 
     def missing_alert_settings(self) -> list[str]:
         """Settings alert processing cannot run without."""

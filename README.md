@@ -16,6 +16,7 @@ WhatsApp is switched off (dry run). See [Status](#status) for exactly what is im
 | --- | --- | --- |
 | API | `uvicorn app.main:app --port 8000` | Alert intake from the Glixify backend (`POST /api/v1/glucose-alerts`), Meta webhooks (`/webhooks/whatsapp`), `/health`, `/ops/summary` |
 | Notification worker | `python -m app.workers.notification_worker` | Re-checks each job, sends (or dry-runs), records the result |
+| Campaign worker | `python -m app.workers.campaign_worker` | Sends (or dry-runs) approved marketing campaigns; only needed for [campaigns](#campaigns) |
 
 - The Glixify backend has already detected and classified each alert. The service never polls for alerts
   and never recalculates glucose thresholds.
@@ -45,8 +46,8 @@ glixify-whatsapp-notifications/
 │   ├── services/                  alert processor, recipients/consent, sender, webhook statuses, templates, phone, audit
 │   ├── workers/                   notification_worker.py, runner.py
 │   └── api/                       alerts.py (alert intake), webhooks.py, ops.py
-├── migrations/                    Alembic (one migration: 0001)
-├── tests/                         116 automated tests
+├── migrations/                    Alembic (0001 alerts, 0002 campaigns)
+├── tests/                         200 automated tests
 ├── .env.example                   all settings, with placeholders only
 ├── templates.example.json         template mapping, to fill after Meta approval
 ├── requirements.txt, requirements-dev.txt
@@ -124,7 +125,7 @@ an empty value means "not set", never a default.
 alembic upgrade head
 ```
 
-This creates the service's six tables, and its own `alembic_version`, inside `whatsapp_notify` only.
+This creates the service's nine tables, and its own `alembic_version`, inside `whatsapp_notify` only.
 It stops with a message if that schema does not exist; it never creates it. Tables in other schemas,
 including any `alembic_version` of Glixify's own, are never read or changed. To undo it, run
 `alembic downgrade base` (this removes only the service's tables).
@@ -150,7 +151,7 @@ $env:TEST_MIGRATION_DATABASE_URL = "postgresql+psycopg://postgres:YOUR_PASSWORD@
 python -m pytest
 ```
 
-Expected result: `116 passed`. Glixify and Meta are replaced by stand-ins inside the tests, so no
+Expected result: `200 passed`. Glixify and Meta are replaced by stand-ins inside the tests, so no
 network access or credentials are needed.
 
 In Command Prompt, use `set TEST_DATABASE_URL=...` instead of `$env:...`.
@@ -236,7 +237,7 @@ The intended set-up is **one API process and one notification worker**. No extra
 
 ## Status
 
-### Implemented and covered by automated tests (116 tests, all passing)
+### Implemented and covered by automated tests (200 tests, all passing)
 
 | Area | What the tests prove |
 | --- | --- |
@@ -283,6 +284,42 @@ The intended set-up is **one API process and one notification worker**. No extra
 | `whatsapp_notify` schema and service login in Glixify's QA and production PostgreSQL; read-only MySQL logins | Approval and set-up by the Glixify database administrator |
 
 ---
+
+## Campaigns
+
+Offers sent to selected patients with a Marketing template that Meta has approved.
+API: `/api/v1/campaigns` (listed at `/docs`).
+
+**Set-up** (in `.env`):
+
+1. `CAMPAIGN_OPERATORS=<admin id>:CREATOR:<key>,<another admin id>:APPROVER:<another key>`. Create each key with
+   `python -c "import secrets; print(secrets.token_urlsafe(32))"` and give it only to that person.
+2. `MARKETING_CONSENT_TYPE=WHATSAPP_MARKETING` (the row must exist in Glixify's `consent_type_master`, and the
+   Glixify app must collect the consent in `consent_master`).
+3. Copy `campaign_templates.example.json` to `campaign_templates.json` and describe each approved template exactly.
+4. Run `alembic upgrade head`, restart the API, and start `python -m app.workers.campaign_worker` (one copy).
+
+**Flow:** create a draft, check who would receive it, send a test, have a *different* person approve it, then start or
+schedule it. It can be paused, resumed or cancelled. Any edit removes the approval.
+
+**Rules**
+
+- Only active patients with marketing consent receive offers. This is checked when the campaign starts and again
+  before each message. The reason for every skipped person is in the report.
+- The "Stop offers" button, a typed `STOP OFFERS`, WhatsApp's own offers setting and Meta error 131050 stop offers
+  only. A typed `STOP` or `UNSUBSCRIBE` still stops **every** message, glucose alerts included.
+- WhatsApp's "resume offers" setting is not applied automatically: the opt-out recorded here stays.
+- Campaigns wait while any glucose alert is due to be sent.
+- A message whose outcome is unknown is never sent again. Errors that would affect everyone (template paused, payment
+  problem, spam limit) pause the campaign.
+- `WHATSAPP_SENDING_ENABLED` and `WHATSAPP_RESTRICT_TO_TEST_RECIPIENTS` apply to alerts and campaigns together.
+  While restricted, everyone outside `WHATSAPP_TEST_RECIPIENTS` is skipped, in dry run too.
+- A campaign completed in dry run is not sent later; create it again. Finish or cancel dry-run campaigns before
+  enabling sending, because messages still waiting would then be sent for real.
+- Users cannot be filtered by health data. Coupon codes are not checked against Glixify's `coupon_master`.
+
+The nullable columns `processed_alerts.alert_threshold` and `whatsapp_notifications.meta_message_status` exist for the
+alert flow but are not filled yet.
 
 ## Behaviour worth knowing
 
