@@ -8,7 +8,7 @@ harmless: an identical one is a duplicate, a different one is a recorded conflic
 import logging
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
 from sqlalchemy import exists, select
@@ -30,7 +30,8 @@ SOURCE = "glixify_backend"   # processed_alerts.source for alerts sent by the Gl
 
 # The details that must match when the same alert ID is submitted again.
 _COMPARED = {"patient_user_id": "patient_id", "glucose_level": "glucose_level",
-             "glucose_value": "glucose_value", "alert_created_at": "alert_created_at"}
+             "glucose_value": "glucose_value", "alert_created_at": "alert_created_at",
+             "alert_threshold": "alert_threshold"}
 
 
 @dataclass(frozen=True)
@@ -63,6 +64,7 @@ class AlertProcessor:
                 pg_insert(ProcessedAlert).values(
                     source=SOURCE, source_alert_id=alert.source_alert_id, patient_id=alert.patient_id,
                     glucose_level=alert.glucose_level or None, glucose_value=alert.glucose_value,
+                    alert_threshold=alert.alert_threshold,
                     alert_created_at=alert.alert_created_at, recorded_doctor_id=alert.recorded_doctor_id,
                     recorded_dha_id=alert.recorded_dha_id, decision=decision, first_seen_at=now,
                 ).on_conflict_do_nothing(constraint="uq_processed_alert_source_id").returning(ProcessedAlert.id)
@@ -73,6 +75,8 @@ class AlertProcessor:
                 log.info("Alert %s not notified: %s", alert.source_alert_id, decision)
                 return IntakeResult(IntakeOutcome.ACCEPTED)
             expires_at = alert.alert_created_at + timedelta(minutes=self._s.alert_max_age_minutes)
+            # Read now only to check that every template value is available; never stored.
+            alert = replace(alert, patient_name=self._recipients.patient_name(alert.patient_id))
             for candidate in self._recipients.candidates(alert.patient_id):
                 self._create_job(s, inserted_id, alert, candidate, now, expires_at)
         return IntakeResult(IntakeOutcome.ACCEPTED)
@@ -84,7 +88,8 @@ class AlertProcessor:
             ProcessedAlert.source == SOURCE, ProcessedAlert.source_alert_id == alert.source_alert_id,
         ).with_for_update()).one()
         received = {"patient_id": alert.patient_id, "glucose_level": alert.glucose_level or None,
-                    "glucose_value": alert.glucose_value, "alert_created_at": alert.alert_created_at}
+                    "glucose_value": alert.glucose_value, "alert_created_at": alert.alert_created_at,
+                    "alert_threshold": alert.alert_threshold}
         differing = tuple(name for name, column in _COMPARED.items()
                           if getattr(stored, column) != received[column])
         if not differing:
@@ -138,6 +143,8 @@ class AlertProcessor:
         spec = self._templates.get(alert.glucose_level, candidate.role)
         if spec:
             job.template_name, job.template_language = spec.name, spec.language
+            if reason is None and self._templates.missing_values(spec, alert):
+                reason = SkipReason.TEMPLATE_VALUE_MISSING
         elif reason is None:
             reason = SkipReason.TEMPLATE_NOT_CONFIGURED
 

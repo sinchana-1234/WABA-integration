@@ -6,10 +6,13 @@ purpose: until they are set, the service records alerts but sends nothing.
 import re
 from functools import lru_cache
 
-from pydantic import field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import URL
 
 from app.services.phone import to_whatsapp_digits
+
+MYSQL_SETTINGS = "MYSQL_HOST, MYSQL_DATABASE, MYSQL_USERNAME, MYSQL_PASSWORD (or GLIXIFY_MYSQL_URL)"
 
 
 def validate_schema_name(value: str) -> str:
@@ -25,19 +28,62 @@ def _csv(value: str) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
+def _connection_url(full_url_name: str, full_url: str, driver: str, default_port: int,
+                    parts: dict[str, object], required: bool) -> str:
+    """The connection URL: either the full URL setting, or one built from the separate settings
+    in `parts` (env-var name -> value, in the order host, port, database, user, password).
+
+    Supplying both forms is refused, so it is never unclear which database is used. Errors name
+    settings only, never their values. URL.create escapes the password, so characters such as
+    @ : / # $ ! ( ) * need no manual encoding."""
+    given = [name for name, value in parts.items() if value not in (None, "")]
+    if full_url:
+        if given:
+            raise ValueError(f"Set either {full_url_name} or the separate settings, not both "
+                             f"(also set: {', '.join(given)})")
+        return full_url
+    needed = [name for name in parts if not name.endswith("_PORT")]  # the port has a default
+    if not given:
+        if required:
+            raise ValueError(f"Database connection not configured: set {', '.join(needed)} "
+                             f"(or {full_url_name})")
+        return ""
+    if missing := [name for name in needed if parts[name] in (None, "")]:
+        raise ValueError(f"Database connection incomplete: missing {', '.join(missing)}")
+    host, port, database, username, password = parts.values()
+    return URL.create(driver, username=username, password=password.get_secret_value(), host=host,
+                      port=port or default_port, database=database).render_as_string(hide_password=False)
+
+
 class Settings(BaseSettings):
     # An empty value (e.g. ALERT_MAX_AGE_MINUTES= in .env) means "not set": optional settings
-    # stay unset and required ones (DATABASE_URL, PHONE_HASH_KEY) fail at start-up.
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore", env_ignore_empty=True)
+    # stay unset and required ones (the PostgreSQL connection, PHONE_HASH_KEY) fail at start-up.
+    # hide_input_in_errors: a configuration error never prints values (passwords, URLs, tokens).
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", env_ignore_empty=True,
+                                      hide_input_in_errors=True)
 
     # --- PostgreSQL holding the service's own tables (read-write, own schema only) ---
-    database_url: str
+    # Set EITHER the DB_* settings (Glixify's convention) OR DATABASE_URL, never both.
+    # database_url is always the final URL used by the application, workers and migrations.
+    database_url: str = Field(default="", repr=False)
+    db_host: str = ""
+    db_port: int | None = Field(default=None, ge=1, le=65535)   # default 5432
+    db_name: str = ""
+    db_user: str = ""
+    db_password: SecretStr | None = None
     # Every service table lives in this schema; the service never uses "public", so it cannot
     # collide with tables (or an alembic_version table) of the database it shares.
     database_schema: str = "whatsapp_notify"
 
     # --- Glixify MySQL, accessed with a read-only user ---
-    glixify_mysql_url: str = ""
+    # Set EITHER the MYSQL_* settings OR GLIXIFY_MYSQL_URL, never both. Optional at start-up:
+    # alert intake and the worker report it as missing until it is set.
+    glixify_mysql_url: str = Field(default="", repr=False)
+    mysql_host: str = ""
+    mysql_port: int | None = Field(default=None, ge=1, le=65535)  # default 3306
+    mysql_database: str = ""
+    mysql_username: str = ""
+    mysql_password: SecretStr | None = None
     glixify_role_patient_id: int = 1
     glixify_role_doctor_id: int = 2
     glixify_role_dha_id: int = 3          # "Health Coach" in Glixify
@@ -92,6 +138,28 @@ class Settings(BaseSettings):
     def _check_schema(cls, value: str) -> str:
         return validate_schema_name(value)
 
+    @model_validator(mode="after")
+    def _build_connection_urls(self) -> "Settings":
+        self.database_url = _connection_url(
+            "DATABASE_URL", self.database_url, "postgresql+psycopg", 5432,
+            {"DB_HOST": self.db_host, "DB_PORT": self.db_port, "DB_NAME": self.db_name,
+             "DB_USER": self.db_user, "DB_PASSWORD": self.db_password}, required=True)
+        self.glixify_mysql_url = _connection_url(
+            "GLIXIFY_MYSQL_URL", self.glixify_mysql_url, "mysql+pymysql", 3306,
+            {"MYSQL_HOST": self.mysql_host, "MYSQL_PORT": self.mysql_port,
+             "MYSQL_DATABASE": self.mysql_database, "MYSQL_USERNAME": self.mysql_username,
+             "MYSQL_PASSWORD": self.mysql_password}, required=False)
+        return self
+
+    @field_validator("alert_api_key", "meta_graph_api_version", "whatsapp_access_token",
+                     "whatsapp_phone_number_id", "whatsapp_business_account_id", "meta_app_secret",
+                     "whatsapp_webhook_verify_token")
+    @classmethod
+    def _strip_credential(cls, value: str) -> str:
+        # Pasted tokens and IDs often carry a trailing space or newline. In a header, the HTTP
+        # layer refuses them before anything is sent; in the URL they break the request.
+        return value.strip()
+
     @property
     def eligible_levels(self) -> set[str]:
         return set(_csv(self.eligible_alert_levels))
@@ -115,7 +183,7 @@ class Settings(BaseSettings):
         """Settings alert processing cannot run without."""
         missing = []
         if not self.glixify_mysql_url:
-            missing.append("GLIXIFY_MYSQL_URL")
+            missing.append(MYSQL_SETTINGS)
         if not self.eligible_levels:
             missing.append("ELIGIBLE_ALERT_LEVELS")
         if self.alert_max_age_minutes is None:

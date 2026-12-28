@@ -28,6 +28,7 @@ class ProcessedAlert(Base):
     patient_id: Mapped[int] = mapped_column(BigInteger)
     glucose_level: Mapped[str | None] = mapped_column(String(32))
     glucose_value: Mapped[float | None] = mapped_column(Float)  # only used if an approved template includes it
+    alert_threshold: Mapped[float | None] = mapped_column(Float)  # mg/dL threshold sent by the Glixify backend
     alert_created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     recorded_doctor_id: Mapped[int | None] = mapped_column(BigInteger)
     recorded_dha_id: Mapped[int | None] = mapped_column(BigInteger)

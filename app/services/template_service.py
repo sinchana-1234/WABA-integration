@@ -3,6 +3,9 @@
 Templates come from a JSON file so names, languages and parameters can change after
 Meta approval without code changes. Only the values listed in PARAMETER_SOURCES can
 be placed in a message; anything more identifying needs a code change and approval.
+patient_name identifies the patient: use it only in templates approved for it. Messages to
+the doctor and DHA are sent only with the patient's disclosure consent, and the name is
+never allowed in a button URL.
 """
 import json
 from dataclasses import dataclass
@@ -12,7 +15,7 @@ from zoneinfo import ZoneInfo
 from app.domain import Role
 from app.integrations.alert_source import SourceAlert
 
-PARAMETER_SOURCES = {"alert_reference", "alert_time", "glucose_value"}
+PARAMETER_SOURCES = {"alert_reference", "alert_time", "glucose_value", "alert_threshold", "patient_name"}
 
 
 @dataclass(frozen=True)
@@ -49,6 +52,8 @@ def _parse_spec(level: str, role: str, raw: dict) -> TemplateSpec:
     button = raw.get("button_url_parameter")
     if button is not None and button not in PARAMETER_SOURCES:
         raise TemplateConfigError(f"{where}: unknown button parameter source {button!r}")
+    if button == "patient_name":
+        raise TemplateConfigError(f"{where}: patient_name is not allowed in a button URL")
     return TemplateSpec(raw["name"], raw["language"], tuple(params), button)
 
 
@@ -80,17 +85,33 @@ class TemplateService:
     def get(self, level: str, role: str) -> TemplateSpec | None:
         return self._specs.get((level, role))
 
-    def _value(self, source: str, alert: SourceAlert) -> str:
+    def _value(self, source: str, alert: SourceAlert) -> str | None:
+        """The text for one parameter, or None if the alert does not have that value."""
         if source == "alert_reference":
             return f"A{alert.source_alert_id}"
         if source == "alert_time":
             return alert.alert_created_at.astimezone(self._tz).strftime("%d %b %Y, %I:%M %p")
         if source == "glucose_value":
-            return "" if alert.glucose_value is None else f"{alert.glucose_value:g} mg/dL"
+            # The number only: approved templates carry the unit (mg/dL) in their fixed text.
+            return None if alert.glucose_value is None else f"{alert.glucose_value:g}"
+        if source == "alert_threshold":
+            return None if alert.alert_threshold is None else f"{alert.alert_threshold:g}"
+        if source == "patient_name":
+            return alert.patient_name or None
         raise TemplateConfigError(source)
+
+    def missing_values(self, spec: TemplateSpec, alert: SourceAlert) -> list[str]:
+        """Parameter sources the template needs but the alert lacks. A message is never sent
+        with a blank parameter: Meta rejects it, or it reaches the recipient incomplete."""
+        sources = [p.source for p in spec.body_parameters]
+        if spec.button_url_parameter:
+            sources.append(spec.button_url_parameter)
+        return [source for source in sources if self._value(source, alert) is None]
 
     def components(self, spec: TemplateSpec, alert: SourceAlert) -> list[dict]:
         """Template components in the shape Meta's send API expects."""
+        if missing := self.missing_values(spec, alert):
+            raise ValueError(f"{spec.name}: alert has no value for {', '.join(missing)}")
         components = []
         if spec.body_parameters:
             parameters = []

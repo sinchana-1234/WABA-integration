@@ -15,3 +15,5 @@ class SourceAlert:
     glucose_value: float | None = None
     recorded_doctor_id: int | None = None  # kept for audit only
     recorded_dha_id: int | None = None
+    alert_threshold: float | None = None   # mg/dL, as configured in Glixify (sent by the backend)
+    patient_name: str | None = None        # looked up in Glixify when needed; never stored

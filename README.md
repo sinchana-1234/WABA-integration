@@ -45,8 +45,8 @@ glixify-whatsapp-notifications/
 │   ├── services/                  alert processor, recipients/consent, sender, webhook statuses, templates, phone, audit
 │   ├── workers/                   notification_worker.py, runner.py
 │   └── api/                       alerts.py (alert intake), webhooks.py, ops.py
-├── migrations/                    Alembic (one migration: 0001)
-├── tests/                         116 automated tests
+├── migrations/                    Alembic (0001 tables, 0002 alert_threshold)
+├── tests/                         146 automated tests
 ├── .env.example                   all settings, with placeholders only
 ├── templates.example.json         template mapping, to fill after Meta approval
 ├── requirements.txt, requirements-dev.txt
@@ -107,12 +107,27 @@ notepad .env
 
 Set at least:
 
-- `DATABASE_URL=postgresql+psycopg://postgres:YOUR_PASSWORD@localhost:5432/YOUR_LOCAL_DATABASE`
-  (the database that holds the `whatsapp_notify` schema; do not add `options` to the URL)
+- PostgreSQL (the database that holds the `whatsapp_notify` schema; locally, your restored copy):
+  `DB_HOST=localhost`, `DB_PORT=5432`, `DB_NAME=mobile_metrics`, `DB_USER=...`, `DB_PASSWORD=...`
 - `DATABASE_SCHEMA=whatsapp_notify` (the default; `public` is refused)
 - `PHONE_HASH_KEY=<the generated value>`
-- `GLIXIFY_MYSQL_URL=mysql+pymysql://READONLY_USER:PASSWORD@QA_HOST:3306/QA_DATABASE_NAME`
+- Glixify MySQL, read-only user (locally, your restored copy): `MYSQL_HOST=localhost`, `MYSQL_PORT=3306`,
+  `MYSQL_DATABASE=revival_dev`, `MYSQL_USERNAME=...`, `MYSQL_PASSWORD=...`
   (alert intake and the notification worker need it to find recipients and re-check them)
+
+How the connection settings are read:
+
+- The service builds both connection URLs itself, so passwords are written as they are, without URL
+  encoding. If a password contains ` #` (space then `#`), put it in single quotes. If it contains `${`,
+  `.env` expands it even in quotes, so set that password as an operating-system environment variable instead.
+- Instead of the separate settings you may give one full URL: `DATABASE_URL` for PostgreSQL or
+  `GLIXIFY_MYSQL_URL` for MySQL. Setting both forms for the same database stops start-up with an error
+  naming them, so it is never unclear which database is used.
+- An operating-system environment variable overrides the same setting in `.env`.
+- Configuration errors name the settings involved but never print their values.
+- `DB_PORT` and `MYSQL_PORT` default to 5432 and 3306. A partly filled set (for example `DB_HOST` without
+  `DB_PASSWORD`) stops start-up and lists what is missing. Without any MySQL settings the service still
+  starts; alert intake and the worker report the MySQL settings as missing.
 - `ALERT_API_KEY=<a second generated value>` (the key the Glixify backend sends; empty = intake disabled)
 
 Leave `WHATSAPP_SENDING_ENABLED=false`. Leave the approval-dependent settings empty until they are approved:
@@ -124,7 +139,7 @@ an empty value means "not set", never a default.
 alembic upgrade head
 ```
 
-This creates the service's six tables, and its own `alembic_version`, inside `whatsapp_notify` only.
+This creates the service's five tables, and its own `alembic_version`, inside `whatsapp_notify` only.
 It stops with a message if that schema does not exist; it never creates it. Tables in other schemas,
 including any `alembic_version` of Glixify's own, are never read or changed. To undo it, run
 `alembic downgrade base` (this removes only the service's tables).
@@ -150,7 +165,7 @@ $env:TEST_MIGRATION_DATABASE_URL = "postgresql+psycopg://postgres:YOUR_PASSWORD@
 python -m pytest
 ```
 
-Expected result: `116 passed`. Glixify and Meta are replaced by stand-ins inside the tests, so no
+Expected result: `146 passed`. Glixify and Meta are replaced by stand-ins inside the tests, so no
 network access or credentials are needed.
 
 In Command Prompt, use `set TEST_DATABASE_URL=...` instead of `$env:...`.
@@ -164,14 +179,14 @@ uvicorn app.main:app --port 8000           # then open http://localhost:8000/hea
 python -m app.workers.notification_worker  # dry run: processes jobs without calling Meta
 ```
 
-**Alert intake answers `503` until it is ready.** It needs `ALERT_API_KEY`, `GLIXIFY_MYSQL_URL` and the
+**Alert intake answers `503` until it is ready.** It needs `ALERT_API_KEY`, the `MYSQL_*` settings and the
 approval-dependent settings `ELIGIBLE_ALERT_LEVELS`, `ALERT_MAX_AGE_MINUTES` and `REPEAT_COOLDOWN_MINUTES`.
 The API logs what is missing at start-up, and `GET /ops/summary` lists it under `alert_intake`.
 
 ### Docker (optional)
 
-Compose starts only the service's processes; it does not start a database. `DATABASE_URL` in `.env`
-points at the existing PostgreSQL. Migrations never run on `up`: run them deliberately with
+Compose starts only the service's processes; it does not start a database. The `DB_*` settings in `.env`
+point at the existing PostgreSQL. Migrations never run on `up`: run them deliberately with
 `docker compose --profile migrate run --rm migrate`, then `docker compose up --build`.
 The Docker files have not been built or run in testing.
 
@@ -236,7 +251,7 @@ The intended set-up is **one API process and one notification worker**. No extra
 
 ## Status
 
-### Implemented and covered by automated tests (116 tests, all passing)
+### Implemented and covered by automated tests (146 tests, all passing)
 
 | Area | What the tests prove |
 | --- | --- |
@@ -245,6 +260,7 @@ The intended set-up is **one API process and one notification worker**. No extra
 | Alert eligibility | Only levels in `ELIGIBLE_ALERT_LEVELS`; blank levels skipped; alerts older than `ALERT_MAX_AGE_MINUTES` recorded but not sent |
 | Duplicate prevention | Resubmitted, out-of-order and concurrently submitted alerts create one set of jobs; concurrent workers never take the same job; repeated webhooks are stored once |
 | Recipients | Patient, current doctor and current DHA resolved independently; missing doctor or DHA, inactive users, invalid and shared numbers, and reassignment are each skipped with a recorded reason |
+| Template values | The glucose reading is sent as a number only (the approved template carries `mg/dL`); a template parameter the alert has no value for is skipped with `TEMPLATE_VALUE_MISSING` at job creation and again before sending, never sent blank. The approved `glixify_sos_alert` gets patient name (read from Glixify `users.first_name`/`last_name`, never stored), reading, threshold (optional `alert_threshold` in the request, stored) and alert time, in that order |
 | Consent | Missing, withdrawn or unconfigured WhatsApp consent, and missing patient disclosure consent, prevent sending. This is checked when the job is created and again just before sending |
 | Opt-out | A STOP reply blocks later messages to that number |
 | Repeat cooldown | Repeat alerts inside `REPEAT_COOLDOWN_MINUTES` are skipped |
@@ -255,7 +271,7 @@ The intended set-up is **one API process and one notification worker**. No extra
 | Read-only Glixify access | Every Glixify query is a SELECT; every Glixify connection is switched to read-only |
 | Migration | `alembic upgrade head` matches the models exactly; `downgrade base` removes everything |
 | Schema isolation | In a database that already has other tables and its own `alembic_version`, migrations create and remove only the service's tables in `whatsapp_notify`; autogenerate proposes no change to tables the service does not own; migrations refuse to run if the schema does not exist |
-| Settings | `.env.example` loads; empty values are treated as not set; an empty required secret is rejected; `DATABASE_SCHEMA` refuses `public`, system schemas and invalid names |
+| Settings | `.env.example` loads; empty values are treated as not set; pasted Meta credentials, IDs and the alert key are stripped of surrounding whitespace; database URLs are built from `DB_*` / `MYSQL_*` with passwords containing any special character, both forms for one database are refused, incomplete or invalid settings are listed by name, and passwords never appear in errors or logs; an empty required secret is rejected; `DATABASE_SCHEMA` refuses `public`, system schemas and invalid names |
 | Windows time zones | `Asia/Kolkata` resolves with no system time-zone data (supplied by `tzdata`) |
 | Send result vs webhook | A timeout, error or late "accepted" never overrides a sent/delivered/read/failed webhook, and no retry is scheduled |
 | Leases | A job whose lease expired while it is still being checked is not reset by recovery |

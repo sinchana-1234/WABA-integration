@@ -61,6 +61,13 @@ class RecipientService:
             result += [Candidate(role, uid) for uid in members] or [Candidate(role, None, missing)]
         return result
 
+    def patient_name(self, patient_id: int) -> str | None:
+        """The patient's name as stored in Glixify, for templates that include it. Used only to
+        fill the message; never stored. Doctor and DHA messages still need the patient's
+        disclosure consent (checked in check())."""
+        person = self._dir.get_person(patient_id)
+        return person.display_name if person else None
+
     def check(self, session: Session, patient_id: int, user_id: int, role: Role) -> RecipientCheck:
         person = self._dir.get_person(user_id)
         if person is None:

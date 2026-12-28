@@ -19,6 +19,14 @@ class Person:
     role_id: int
     status: int
     mobile_number: str | None
+    first_name: str | None = None   # read only by get_person (users.first_name / last_name)
+    last_name: str | None = None
+
+    @property
+    def display_name(self) -> str | None:
+        """First and last name as stored, or None if neither is set."""
+        parts = [p.strip() for p in (self.first_name, self.last_name) if p and p.strip()]
+        return " ".join(parts) or None
 
 
 @dataclass(frozen=True)
@@ -48,10 +56,12 @@ class GlixifyDirectory:
         self._active = settings.glixify_active_user_status
 
     def get_person(self, user_id: int) -> Person | None:
-        sql = text("SELECT id, role_id, status, mobile_number FROM users WHERE id = :id")
+        sql = text("SELECT id, role_id, status, mobile_number, first_name, last_name FROM users WHERE id = :id")
         with self._engine.connect() as conn:
             row = conn.execute(sql, {"id": user_id}).first()
-        return Person(row.id, row.role_id, row.status, row.mobile_number) if row else None
+        if row is None:
+            return None
+        return Person(row.id, row.role_id, row.status, row.mobile_number, row.first_name, row.last_name)
 
     def current_care_team(self, patient_id: int) -> list[Person]:
         sql = text(

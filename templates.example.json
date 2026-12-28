@@ -1,9 +1,9 @@
 {
-  "_comment": "Copy to templates.json after Meta approval. Names, languages and parameters must match the approved templates exactly. Allowed parameter sources: alert_reference, alert_time, glucose_value. A level/role with no entry is skipped with TEMPLATE_NOT_CONFIGURED.",
+  "_comment": "Copy to templates.json after Meta approval. Names, languages and parameters must match the approved templates exactly. Allowed parameter sources: alert_reference, alert_time, glucose_value and alert_threshold (numbers only; the approved template text must contain the unit), patient_name (read from Glixify; doctor and DHA messages need the patient's disclosure consent). glixify_sos_alert has care-team wording, so it is mapped only for LOW_L2 doctor and DHA. A level/role with no entry is skipped with TEMPLATE_NOT_CONFIGURED; a parameter the alert has no value for is skipped with TEMPLATE_VALUE_MISSING.",
   "LOW_L2": {
     "PATIENT": {"name": "REPLACE_with_approved_name", "language": "en", "body_parameters": ["alert_reference"]},
-    "DOCTOR":  {"name": "REPLACE_with_approved_name", "language": "en", "body_parameters": ["alert_reference"]},
-    "DHA":     {"name": "REPLACE_with_approved_name", "language": "en", "body_parameters": ["alert_reference"]}
+    "DOCTOR":  {"name": "glixify_sos_alert", "language": "en", "body_parameters": ["patient_name", "glucose_value", "alert_threshold", "alert_time"]},
+    "DHA":     {"name": "glixify_sos_alert", "language": "en", "body_parameters": ["patient_name", "glucose_value", "alert_threshold", "alert_time"]}
   },
   "VERY_HIGH": {
     "PATIENT": {"name": "REPLACE_with_approved_name", "language": "en", "body_parameters": ["alert_reference"]},

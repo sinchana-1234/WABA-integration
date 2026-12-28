@@ -100,8 +100,8 @@ class FakeDirectory:
         self.team: dict[int, set[int]] = {}
         self.consents: dict[tuple[int, str], ConsentRecord] = {}
 
-    def add(self, user_id, role_id, phone, status=1):
-        self.people[user_id] = Person(user_id, role_id, status, phone)
+    def add(self, user_id, role_id, phone, status=1, first_name=None, last_name=None):
+        self.people[user_id] = Person(user_id, role_id, status, phone, first_name, last_name)
 
     def consent(self, user_id, ctype, accepted=True, withdrawn=False):
         self.consents[(user_id, ctype)] = ConsentRecord(
@@ -163,7 +163,7 @@ def clock():
 def directory():
     """Patient 100 with doctor 200 and DHA 300, everyone active and consenting."""
     d = FakeDirectory()
-    d.add(PATIENT, 1, "+919800000100")
+    d.add(PATIENT, 1, "+919800000100", first_name="Test", last_name="Patient")   # synthetic
     d.add(DOCTOR, 2, "+919800000200")
     d.add(DHA, 3, "+919800000300")
     d.team[PATIENT] = {DOCTOR, DHA}
@@ -188,6 +188,14 @@ def recipients(directory, settings):
     return RecipientService(directory, settings)
 
 
-def alert(alert_id, clock, level="LOW_L2", patient=PATIENT, minutes_ago=1, value=48.0):
+def alert(alert_id, clock, level="LOW_L2", patient=PATIENT, minutes_ago=1, value=48.0, threshold=None):
     return SourceAlert(source_alert_id=str(alert_id), patient_id=patient, glucose_level=level,
-                       alert_created_at=clock.now - timedelta(minutes=minutes_ago), glucose_value=value)
+                       alert_created_at=clock.now - timedelta(minutes=minutes_ago), glucose_value=value,
+                       alert_threshold=threshold)
+
+
+# The approved "glixify_sos_alert" template: patient name, reading, threshold, alert time (positional).
+SOS_TEMPLATES = {"LOW_L2": {role: {
+    "name": "glixify_sos_alert", "language": "en",
+    "body_parameters": ["patient_name", "glucose_value", "alert_threshold", "alert_time"]}
+    for role in ("PATIENT", "DOCTOR", "DHA")}}

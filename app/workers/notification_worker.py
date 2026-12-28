@@ -2,7 +2,7 @@
 import logging
 import sys
 
-from app.config import get_settings
+from app.config import MYSQL_SETTINGS, get_settings
 from app.workers.runner import run_forever
 from app.wiring import notification_sender
 
@@ -10,7 +10,7 @@ from app.wiring import notification_sender
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     settings = get_settings()
-    missing = [] if settings.glixify_mysql_url else ["GLIXIFY_MYSQL_URL"]  # needed for re-checks
+    missing = [] if settings.glixify_mysql_url else [MYSQL_SETTINGS]  # needed for re-checks
     if settings.whatsapp_sending_enabled:
         missing += settings.missing_sending_settings()
     if missing:

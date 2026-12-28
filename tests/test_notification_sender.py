@@ -9,7 +9,7 @@ from app.integrations.whatsapp_client import SendOutcome
 from app.models import Notification
 from app.services.alert_processor import AlertProcessor
 from app.services.notification_sender import NotificationSender
-from tests.conftest import DOCTOR, PATIENT, WA_CONSENT, alert, make_settings
+from tests.conftest import DOCTOR, PATIENT, SOS_TEMPLATES, WA_CONSENT, alert, make_settings
 
 
 class FakeClient:
@@ -199,6 +199,36 @@ def test_missing_consent_before_sending_blocks_the_send(sessions, directory, rec
     patient = by_role(sessions)["PATIENT"]
     assert (patient.status, patient.skip_reason) == (Status.SKIPPED, "NO_CONSENT")
     assert all(call[0] != "919800000100" for call in client.calls)
+
+
+def test_sos_alert_is_sent_with_name_reading_threshold_and_time(sessions, recipients, clock):
+    from app.services.template_service import TemplateService
+    sos = TemplateService.from_dict(SOS_TEMPLATES, "Asia/Kolkata")
+    AlertProcessor(sessions, recipients, sos, make_settings(), clock).process_alert(
+        alert(1, clock, value=52.0, threshold=70.0))
+    client = FakeClient()
+    sender_for(sessions, recipients, sos, clock, client).run_once()
+    patient_call = next(c for c in client.calls if c[0] == "919800000100")
+    assert patient_call[1] == "glixify_sos_alert"
+    assert [p["text"] for p in patient_call[2][0]["parameters"]] == \
+        ["Test Patient", "52", "70", "22 Dec 2026, 02:29 PM"]
+    assert {n.status for n in by_role(sessions).values()} == {Status.ACCEPTED}
+
+
+def test_template_value_missing_at_send_time_is_skipped_not_sent_blank(sessions, recipients, templates, clock):
+    """Jobs queued under the old template mapping; the worker restarts with a template that needs
+    the glucose reading, which this alert does not have. Nothing is sent with a blank parameter."""
+    from app.services.template_service import TemplateService
+    AlertProcessor(sessions, recipients, templates, make_settings(), clock).process_alert(
+        alert(1, clock, value=None))
+    needs_reading = TemplateService.from_dict({"LOW_L2": {role: {
+        "name": f"low_{role.lower()}", "language": "en", "body_parameters": ["glucose_value"]}
+        for role in ("PATIENT", "DOCTOR", "DHA")}}, "Asia/Kolkata")
+    client = FakeClient()
+    sender_for(sessions, recipients, needs_reading, clock, client).run_once()
+    assert client.calls == []
+    assert {(n.status, n.skip_reason) for n in by_role(sessions).values()} == \
+        {(Status.SKIPPED, "TEMPLATE_VALUE_MISSING")}
 
 
 # --- Webhook arrives before the HTTP send result (race) ------------------------------------

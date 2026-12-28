@@ -31,6 +31,8 @@ class GlucoseAlertIn(BaseModel):
     glucose_level: str = Field(pattern=r"^[A-Za-z0-9_]{1,32}$")   # Glixify's own classification
     glucose_value: float | None = Field(default=None, ge=0, allow_inf_nan=False)  # mg/dL
     alert_created_at: AwareDatetime                                 # must carry a time-zone offset
+    # Proposed, pending confirmation by the Glixify backend team: the threshold that was crossed.
+    alert_threshold: float | None = Field(default=None, ge=0, allow_inf_nan=False)  # mg/dL
 
     @field_validator("alert_id", mode="before")
     @classmethod
@@ -65,7 +67,7 @@ def receive_glucose_alert(body: GlucoseAlertIn, settings: Settings = Depends(get
                                    "msg": "alert_created_at is in the future"}])
     alert = SourceAlert(source_alert_id=body.alert_id, patient_id=body.patient_user_id,
                         glucose_level=body.glucose_level, glucose_value=body.glucose_value,
-                        alert_created_at=body.alert_created_at)
+                        alert_created_at=body.alert_created_at, alert_threshold=body.alert_threshold)
     try:
         result = processor.process_alert(alert)
     except SQLAlchemyError:

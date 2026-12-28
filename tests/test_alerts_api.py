@@ -107,6 +107,8 @@ def test_endpoint_is_disabled_until_a_key_is_configured(intake, sessions, clock)
     {"glucose_value": -5},
     {"alert_created_at": "2026-12-22T09:00:00"},          # no time-zone offset
     {"alert_created_at": "yesterday"},
+    {"alert_threshold": -1},
+    {"alert_threshold": "seventy"},
 ])
 def test_invalid_requests_are_rejected_and_nothing_is_stored(intake, sessions, clock, change):
     payload = {k: v for k, v in body(clock, **change).items() if v is not None}
@@ -143,3 +145,16 @@ def test_glixify_database_failure_returns_503_then_retry_succeeds(intake, sessio
     retry = intake().post("/api/v1/glucose-alerts", json=body(clock), headers=AUTH)   # same alert ID
     assert retry.status_code == 202
     assert stored(sessions) == (1, 3)
+
+
+def test_alert_threshold_is_optional_stored_and_part_of_duplicate_check(intake, sessions, clock):
+    client = intake()
+    assert client.post("/api/v1/glucose-alerts", json=body(clock, alert_threshold=70), headers=AUTH).status_code == 202
+    with sessions() as s:
+        assert s.scalar(select(ProcessedAlert.alert_threshold)) == 70
+    again = client.post("/api/v1/glucose-alerts", json=body(clock, alert_threshold=70), headers=AUTH)
+    assert again.json()["status"] == "duplicate"
+    changed = client.post("/api/v1/glucose-alerts", json=body(clock, alert_threshold=80), headers=AUTH)
+    assert (changed.status_code, changed.json()["conflicting_fields"]) == (409, ["alert_threshold"])
+    without = client.post("/api/v1/glucose-alerts", json=body(clock, alert_id="48299"), headers=AUTH)
+    assert without.status_code == 202                       # still optional until the contract is agreed

@@ -117,7 +117,10 @@ class NotificationSender:
                 self._skip(s, job, SkipReason.TEMPLATE_NOT_CONFIGURED, now)
                 return
 
-            alert = self._alert_for(s, job)
+            alert = self._alert_for(s, job, spec)
+            if self._templates.missing_values(spec, alert):
+                self._skip(s, job, SkipReason.TEMPLATE_VALUE_MISSING, now)
+                return
             components = self._templates.components(spec, alert)
             job.template_name, job.template_language = spec.name, spec.language
             job.phone_last4 = last4(check.phone_digits)
@@ -189,12 +192,14 @@ class NotificationSender:
         return ceiling / 2 + self._rng.uniform(0, ceiling / 2)
 
     # --- helpers ---------------------------------------------------------------
-    @staticmethod
-    def _alert_for(s: Session, job: Notification) -> SourceAlert:
+    def _alert_for(self, s: Session, job: Notification, spec) -> SourceAlert:
         pa = s.get(ProcessedAlert, job.processed_alert_id)
+        needs_name = any(p.source == "patient_name" for p in spec.body_parameters)
         return SourceAlert(source_alert_id=pa.source_alert_id, patient_id=pa.patient_id,
                            glucose_level=pa.glucose_level, alert_created_at=pa.alert_created_at,
-                           glucose_value=pa.glucose_value)
+                           glucose_value=pa.glucose_value, alert_threshold=pa.alert_threshold,
+                           # Read fresh from Glixify just before sending; never stored.
+                           patient_name=self._recipients.patient_name(pa.patient_id) if needs_name else None)
 
     def _skip(self, s: Session, job: Notification, reason: SkipReason, now: datetime) -> None:
         job.skip_reason = reason

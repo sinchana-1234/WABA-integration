@@ -8,7 +8,7 @@ from app.domain import AlertDecision, IntakeOutcome, Status
 from app.models import Notification, NotificationEvent, ProcessedAlert
 from app.services.alert_processor import AlertProcessor
 from app.services.recipient_service import RecipientService
-from tests.conftest import DHA, DISCLOSURE, DOCTOR, PATIENT, WA_CONSENT, alert, make_settings
+from tests.conftest import DHA, DISCLOSURE, DOCTOR, PATIENT, SOS_TEMPLATES, WA_CONSENT, alert, make_settings
 
 
 def make_processor(sessions, recipients, templates, clock, settings=None):
@@ -134,6 +134,21 @@ def test_missing_template_is_a_skip_reason(sessions, recipients, clock):
     assert reasons == {"PATIENT": None, "DOCTOR": "TEMPLATE_NOT_CONFIGURED", "DHA": "TEMPLATE_NOT_CONFIGURED"}
 
 
+def test_template_needing_a_reading_the_alert_lacks_is_skipped(sessions, recipients, clock):
+    from app.services.template_service import TemplateService
+    needs_reading = TemplateService.from_dict({"LOW_L2": {role: {
+        "name": f"low_{role.lower()}", "language": "en", "body_parameters": ["glucose_value", "alert_time"]}
+        for role in ("PATIENT", "DOCTOR", "DHA")}}, "Asia/Kolkata")
+    processor = make_processor(sessions, recipients, needs_reading, clock)
+    processor.process_alert(alert(95, clock, value=None))
+    assert {n.skip_reason for n in jobs(sessions).values()} == {"TEMPLATE_VALUE_MISSING"}
+    processor.process_alert(alert(96, clock, value=52.0))
+    with sessions() as s:
+        queued = s.scalars(select(Notification).join(ProcessedAlert)
+                           .where(ProcessedAlert.source_alert_id == "96")).all()
+    assert {n.status for n in queued} == {Status.PENDING}
+
+
 def test_repeat_alerts_within_cooldown_are_skipped(sessions, recipients, templates, clock):
     processor = make_processor(sessions, recipients, templates, clock)
     processor.process_alert(alert(100, clock))
@@ -175,3 +190,18 @@ def test_concurrent_submissions_of_the_same_alert_create_one_set_of_jobs(session
         t.join()
     assert sorted(outcomes) == sorted([IntakeOutcome.ACCEPTED] + [IntakeOutcome.DUPLICATE] * 3)
     assert count(sessions, Notification) == 3
+
+
+def test_sos_template_is_queued_only_when_name_and_threshold_are_available(sessions, directory, recipients, clock):
+    from app.services.template_service import TemplateService
+    sos = TemplateService.from_dict(SOS_TEMPLATES, "Asia/Kolkata")
+    processor = make_processor(sessions, recipients, sos, clock, make_settings(repeat_cooldown_minutes=0))
+    processor.process_alert(alert(130, clock, threshold=70.0))
+    assert {n.status for n in jobs(sessions).values()} == {Status.PENDING}
+    processor.process_alert(alert(131, clock, level="LOW_L2", threshold=None))   # no threshold sent
+    directory.add(PATIENT, 1, "+919800000100", first_name=None, last_name=None)  # no name in Glixify
+    processor.process_alert(alert(132, clock, threshold=70.0))
+    with sessions() as s:
+        reasons = dict(s.execute(select(ProcessedAlert.source_alert_id, Notification.skip_reason)
+                                 .join(Notification).where(Notification.recipient_role == "PATIENT")).all())
+    assert reasons["131"] == "TEMPLATE_VALUE_MISSING" and reasons["132"] == "TEMPLATE_VALUE_MISSING"

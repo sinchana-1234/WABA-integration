@@ -1,5 +1,5 @@
 # Runs the service's processes only. The service's tables live in their own schema inside the
-# existing Glixify PostgreSQL database (DATABASE_URL / DATABASE_SCHEMA in .env), so no database is started here.
+# existing Glixify PostgreSQL database (DB_* / DATABASE_SCHEMA in .env), so no database is started here.
 # Migrations never run automatically: run them deliberately, once per release:
 #   docker compose --profile migrate run --rm migrate
 services:
