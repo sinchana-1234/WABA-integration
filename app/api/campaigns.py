@@ -114,10 +114,7 @@ def options(who: Operator, campaigns: Service, settings: Settings = Depends(get_
     return {"user_id": who.user_id, "role": who.role, "sending_enabled": settings.whatsapp_sending_enabled,
             "restricted_to_test_recipients": settings.whatsapp_restrict_to_test_recipients,
             "consent_configured": bool(settings.marketing_consent_type),
-            "max_recipients": settings.campaign_max_recipients,
-            "templates": [{"name": t.name, "language": t.language, "body_text": t.body_text,
-                           "parameters": t.typed_parameters, "needs_coupon": t.needs_coupon, "header": t.header}
-                          for t in campaigns.templates.all()]}
+            "max_recipients": settings.campaign_max_recipients, **_run(campaigns.template_options)}
 
 
 @router.get("/api/v1/campaign-users")

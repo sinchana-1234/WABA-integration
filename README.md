@@ -41,13 +41,15 @@ glixify-whatsapp-notifications/
 │   ├── wiring.py                  builds services from settings
 │   ├── integrations/
 │   │   ├── alert_source.py        the alert as received from the Glixify backend
+│   │   ├── meta_templates.py      approved Marketing templates, read from Meta
+│   │   ├── user_directory.py      read-only queries: users and offer consent for campaigns
 │   │   ├── glixify_directory.py   read-only queries: people, care team, consent
 │   │   └── whatsapp_client.py     Meta Cloud API client
 │   ├── services/                  alert processor, recipients/consent, sender, webhook statuses, templates, phone, audit
 │   ├── workers/                   notification_worker.py, runner.py
 │   └── api/                       alerts.py (alert intake), webhooks.py, ops.py
 ├── migrations/                    Alembic (0001 alerts, 0002 campaigns)
-├── tests/                         200 automated tests
+├── tests/                         212 automated tests
 ├── .env.example                   all settings, with placeholders only
 ├── templates.example.json         template mapping, to fill after Meta approval
 ├── requirements.txt, requirements-dev.txt
@@ -151,7 +153,7 @@ $env:TEST_MIGRATION_DATABASE_URL = "postgresql+psycopg://postgres:YOUR_PASSWORD@
 python -m pytest
 ```
 
-Expected result: `200 passed`. Glixify and Meta are replaced by stand-ins inside the tests, so no
+Expected result: `212 passed`. Glixify and Meta are replaced by stand-ins inside the tests, so no
 network access or credentials are needed.
 
 In Command Prompt, use `set TEST_DATABASE_URL=...` instead of `$env:...`.
@@ -237,7 +239,7 @@ The intended set-up is **one API process and one notification worker**. No extra
 
 ## Status
 
-### Implemented and covered by automated tests (200 tests, all passing)
+### Implemented and covered by automated tests (212 tests, all passing)
 
 | Area | What the tests prove |
 | --- | --- |
@@ -296,7 +298,10 @@ API: `/api/v1/campaigns` (listed at `/docs`).
    `python -c "import secrets; print(secrets.token_urlsafe(32))"` and give it only to that person.
 2. `MARKETING_CONSENT_TYPE=WHATSAPP_MARKETING` (the row must exist in Glixify's `consent_type_master`, and the
    Glixify app must collect the consent in `consent_master`).
-3. Copy `campaign_templates.example.json` to `campaign_templates.json` and describe each approved template exactly.
+3. Set `META_GRAPH_API_VERSION`, `WHATSAPP_ACCESS_TOKEN` and `WHATSAPP_BUSINESS_ACCOUNT_ID`: templates are then read
+   from Meta. `GET /api/v1/campaign-options` lists the usable ones (approved, Marketing, with a "Stop offers" button)
+   and why any other Marketing template cannot be used. A newly approved template appears within a minute.
+   Without these settings, `campaign_templates.json` is used (copy `campaign_templates.example.json`).
 4. Run `alembic upgrade head`, restart the API, and start `python -m app.workers.campaign_worker` (one copy).
 
 **Flow:** create a draft, check who would receive it, send a test, have a *different* person approve it, then start or

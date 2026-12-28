@@ -96,7 +96,8 @@ class Settings(BaseSettings):
     # Empty = the campaign API answers 503 (disabled).
     campaign_operators: str = ""
     marketing_consent_type: str = ""      # consent_master.consent_type for offers; no default
-    campaign_templates_file: str = "campaign_templates.json"
+    campaign_stop_button_text: str = "Stop offers"   # quick-reply button every campaign template must have
+    campaign_templates_file: str = "campaign_templates.json"   # used only without Meta credentials
     campaign_phone_number_id: str = ""    # empty = the same number as alerts
     campaign_max_sends_per_second: float = 5.0
     campaign_expiry_hours: int = 24       # unsent messages are dropped this long after the start
@@ -136,6 +137,10 @@ class Settings(BaseSettings):
     @property
     def marketing_opt_out_words(self) -> set[str]:
         return {word.upper() for word in _csv(self.marketing_opt_out_keywords)}
+
+    @property
+    def can_read_meta_templates(self) -> bool:
+        return bool(self.meta_graph_api_version and self.whatsapp_access_token and self.whatsapp_business_account_id)
 
     @property
     def campaign_sender_id(self) -> str:

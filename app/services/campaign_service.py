@@ -23,7 +23,8 @@ from app.integrations.user_directory import UserDirectory, UserFilter
 from app.integrations.whatsapp_client import WhatsAppClient
 from app.models import Campaign, CampaignRecipient
 from app.services.audit import transition, utcnow
-from app.services.campaign_templates import CampaignContentError, CampaignTemplate, CampaignTemplates
+from app.services.campaign_templates import (CampaignContentError, CampaignTemplate, CampaignTemplates,
+                                             TemplatesUnavailable)
 from app.services.marketing_eligibility import MarketingEligibility
 from app.services.phone import last4, to_whatsapp_digits
 
@@ -76,11 +77,25 @@ class CampaignService:
             {**asdict(u), "phone_last4": last4(checks[u.user_id].phone_digits) if checks[u.user_id].phone_digits else None,
              "can_receive": checks[u.user_id].ok, "reason": checks[u.user_id].skip_reason} for u in listed]}
 
+    def template_options(self) -> dict:
+        """Templates the admin can choose from, and the Marketing templates that cannot be used, with the reason."""
+        try:
+            return {"templates_source": self.templates.source,
+                    "templates": [{"name": t.name, "language": t.language, "body_text": t.body_text,
+                                   "parameters": t.typed_parameters, "needs_coupon": t.needs_coupon,
+                                   "header": t.header} for t in self.templates.all()],
+                    "unusable_templates": self.templates.unusable()}
+        except TemplatesUnavailable as exc:
+            raise CampaignError(503, str(exc))
+
     # --- drafts --------------------------------------------------------------
     def _template(self, name: str, language: str) -> CampaignTemplate:
-        template = self.templates.get(name, language)
+        try:
+            template = self.templates.get(name, language)
+        except TemplatesUnavailable as exc:
+            raise CampaignError(503, str(exc))
         if template is None:
-            raise CampaignError(422, f"template {name} ({language}) is not in the campaign templates file")
+            raise CampaignError(422, f"template {name} ({language}) is not an approved campaign template")
         return template
 
     def _audience(self, draft: CampaignDraft) -> dict:

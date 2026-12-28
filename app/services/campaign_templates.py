@@ -1,7 +1,7 @@
 """The approved Marketing templates a campaign may use, and the message built from one.
 
-They come from a JSON file (see campaign_templates.example.json), so an approved template can be
-added without a code change. The file must describe each template exactly as Meta approved it.
+They are read from Meta (app/integrations/meta_templates.py). Without Meta credentials, for example
+for a dry run on a developer's computer, they come from a JSON file (campaign_templates.example.json).
 Every template must have a "Stop offers" quick-reply button.
 """
 import json
@@ -13,11 +13,15 @@ STOP_OFFERS_PAYLOAD = "STOP_OFFERS"   # sent back by Meta when the "Stop offers"
 COUPON_PARAMETER = "coupon_code"      # filled from the campaign's coupon code, never typed separately
 MAX_COUPON_LENGTH = 20                # Meta's limit for the copy-code button
 
-_PLACEHOLDER = re.compile(r"\{\{\s*(\w+)\s*\}\}")
+PLACEHOLDER = re.compile(r"\{\{\s*(\w+)\s*\}\}")
 
 
 class CampaignTemplateError(ValueError):
     """The templates file is wrong."""
+
+
+class TemplatesUnavailable(RuntimeError):
+    """The templates cannot be read right now."""
 
 
 class CampaignContentError(ValueError):
@@ -68,7 +72,7 @@ class CampaignTemplate:
         return coupon if name == COUPON_PARAMETER else values[name]
 
     def preview(self, coupon: str | None, values: dict[str, str]) -> str:
-        return _PLACEHOLDER.sub(lambda m: self._value(m.group(1), coupon, values), self.body_text)
+        return PLACEHOLDER.sub(lambda m: self._value(m.group(1), coupon, values), self.body_text)
 
     def components(self, coupon: str | None, values: dict[str, str], header_url: str | None) -> list[dict]:
         """Template components in the shape Meta's send API expects."""
@@ -104,7 +108,7 @@ def _parse(raw: dict) -> CampaignTemplate:
     parameters = tuple(raw.get("body_parameters", []))
     if len(set(parameters)) != len(parameters):
         raise CampaignTemplateError(f"{where}: a body parameter is listed twice")
-    if set(_PLACEHOLDER.findall(raw["body_text"])) != set(parameters):
+    if set(PLACEHOLDER.findall(raw["body_text"])) != set(parameters):
         raise CampaignTemplateError(f"{where}: body_parameters must match the {{{{placeholders}}}} in body_text")
     header = raw.get("header")
     if header not in (None, "IMAGE", "VIDEO"):
@@ -119,6 +123,8 @@ def _parse(raw: dict) -> CampaignTemplate:
 
 
 class CampaignTemplates:
+    source = "file"
+
     def __init__(self, templates: list[CampaignTemplate]):
         self._by_key = {(t.name, t.language): t for t in templates}
         if len(self._by_key) != len(templates):
@@ -140,3 +146,6 @@ class CampaignTemplates:
 
     def all(self) -> list[CampaignTemplate]:
         return list(self._by_key.values())
+
+    def unusable(self) -> list[dict]:
+        return []

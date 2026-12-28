@@ -14,6 +14,7 @@ from sqlalchemy import func, select
 from app.config import CampaignOperator, get_settings
 from app.domain import CampaignStatus, Role, Status
 from app.integrations import user_directory
+from app.integrations.meta_templates import MetaTemplates
 from app.integrations.user_directory import ListedUser, MarketingFacts, UserFilter
 from app.integrations.whatsapp_client import SendOutcome, WhatsAppClient
 from app.main import app
@@ -22,7 +23,8 @@ from app.models import (Campaign, CampaignRecipient, CampaignRecipientEvent, Mar
 from app.services.alert_processor import AlertProcessor
 from app.services.campaign_sender import CampaignSender
 from app.services.campaign_service import CampaignDraft, CampaignError, CampaignService
-from app.services.campaign_templates import (CampaignContentError, CampaignTemplateError, CampaignTemplates)
+from app.services.campaign_templates import (CampaignContentError, CampaignTemplateError, CampaignTemplates,
+                                             TemplatesUnavailable)
 from app.services.marketing_eligibility import MarketingEligibility
 from app.services.recipient_service import RecipientService
 from app.services.status_service import StatusService
@@ -338,6 +340,113 @@ def test_client_uses_the_campaign_number_and_reads_the_message_status():
     assert [r.url.path for r in sent] == ["/v23.0/CAMPAIGN_NUMBER/messages", "/v23.0/PNID/messages"]
     assert (outcome.wamid, outcome.message_status) == ("wamid.x", "held_for_quality_assessment")
     assert json.loads(sent[0].content)["template"]["name"] == "offer"
+
+
+# --- templates read from Meta ----------------------------------------------------------------
+def meta_template(**changes):
+    """Shaped like Meta's answer for a real approved template."""
+    return {**{"name": "glixify_offer", "parameter_format": "NAMED", "language": "en", "status": "APPROVED",
+               "category": "MARKETING", "id": "1", "components": [
+                   {"type": "BODY", "text": "Get {{discount}} off. Use {{coupon_code}} before {{expiry_date}}.",
+                    "example": {"body_text_named_params": [{"param_name": "discount", "example": "20%"}]}},
+                   {"type": "BUTTONS", "buttons": [{"type": "QUICK_REPLY", "text": "Stop offers"},
+                                                   {"type": "COPY_CODE", "text": "Copy offer code", "example": ["SAVE20"]}]}]},
+            **changes}
+
+
+class FakeMeta:
+    def __init__(self, *pages):
+        self.pages, self.requests, self.error, self.now = list(pages), [], None, 0.0
+        self.templates = MetaTemplates(make_settings(), httpx.Client(transport=httpx.MockTransport(self.answer)),
+                                       clock=lambda: self.now)
+
+    def answer(self, request):
+        self.requests.append(request)
+        if self.error:
+            return self.error
+        index = int(request.url.params.get("after", 0))
+        paging = {"cursors": {"after": str(index + 1)}}
+        if index + 1 < len(self.pages):
+            paging["next"] = "https://elsewhere.example/?access_token=secret"
+        return httpx.Response(200, json={"data": self.pages[index], "paging": paging})
+
+
+def test_an_approved_template_is_read_from_meta():
+    meta = FakeMeta([meta_template()])
+    t = meta.templates.get("glixify_offer", "en")
+    assert (t.parameters, t.typed_parameters, t.named, t.needs_coupon) == (
+        ("discount", "coupon_code", "expiry_date"), ["discount", "expiry_date"], True, True)
+    assert (t.stop_button_index, t.coupon_button_index, t.header) == (0, 1, None)
+    assert meta.requests[0].url.path == "/v23.0/WABA/message_templates"
+    assert meta.requests[0].headers["authorization"] == "Bearer test-token"
+
+
+def test_numbered_templates_and_media_headers_are_understood():
+    body = {"type": "BODY", "text": "{{2}} then {{1}}"}
+    meta = FakeMeta([meta_template(parameter_format="POSITIONAL", components=[
+        {"type": "HEADER", "format": "IMAGE"}, body, {"type": "FOOTER", "text": "Glixify"},
+        {"type": "BUTTONS", "buttons": [{"type": "URL", "text": "Open", "url": "https://glixify.example"},
+                                        {"type": "QUICK_REPLY", "text": "STOP OFFERS"}]}])])
+    t = meta.templates.all()[0]
+    assert (t.parameters, t.named, t.header, t.stop_button_index, t.needs_coupon) == (("1", "2"), False, "IMAGE", 1, False)
+
+
+BUTTONS = meta_template()["components"][1]
+
+
+@pytest.mark.parametrize("changes, reason", [
+    (dict(status="PENDING"), "PENDING"), (dict(status="PAUSED"), "PAUSED"),
+    (dict(components=meta_template()["components"][:1]), "Stop offers"),
+    (dict(components=[{"type": "CAROUSEL"}, BUTTONS]), "carousel"),
+    (dict(components=[{"type": "HEADER", "format": "DOCUMENT"}, BUTTONS]), "document"),
+    (dict(components=[{"type": "BODY", "text": "x"}, {"type": "BUTTONS", "buttons": [
+        {"type": "URL", "url": "https://x.example/{{1}}"}]}]), "button 1")])
+def test_marketing_templates_that_cannot_be_used_are_listed_with_the_reason(changes, reason):
+    meta = FakeMeta([meta_template(**changes)])
+    assert meta.templates.all() == []
+    assert reason in meta.templates.unusable()[0]["reason"]
+
+
+def test_alert_templates_never_appear():
+    meta = FakeMeta([meta_template(name="glucose_alert", category="UTILITY")])
+    assert (meta.templates.all(), meta.templates.unusable()) == ([], [])
+
+
+def test_every_page_is_read_without_following_metas_link():
+    meta = FakeMeta([meta_template(name="a")], [meta_template(name="b")])
+    assert [t.name for t in meta.templates.all()] == ["a", "b"]
+    assert {r.url.host for r in meta.requests} == {"graph.facebook.com"}
+
+
+def test_the_list_is_kept_for_a_minute_and_survives_a_short_meta_failure():
+    meta = FakeMeta([])
+    assert meta.templates.all() == []
+    meta.pages = [[meta_template()]]
+    assert meta.templates.all() == [] and len(meta.requests) == 1
+    meta.now = 61
+    assert len(meta.templates.all()) == 1                      # the new template has appeared
+    meta.error = httpx.Response(500, json={"error": {"code": 2, "message": "temporary"}})
+    meta.now = 200
+    assert len(meta.templates.all()) == 1
+    meta.now = 700
+    with pytest.raises(TemplatesUnavailable, match="error 2: temporary"):
+        meta.templates.all()
+
+
+def test_unreadable_templates_give_503_and_the_worker_waits(api, world):
+    cid = world.started(user_ids=[1])
+    meta = FakeMeta([])
+    meta.error = httpx.Response(401, json={"error": {"code": 190, "message": "token expired"}})
+    world.service.templates = meta.templates
+    for answer in (api.get("/api/v1/campaign-options", headers=as_(CREATOR)),
+                   api.post("/api/v1/campaigns", json=BODY, headers=as_(CREATOR))):
+        assert answer.status_code == 503 and "token expired" in answer.json()["detail"]
+    world.worker.run_once()
+    assert (world.jobs(cid)[1].status, world.status(cid), world.client.calls) == ("PENDING", "RUNNING", [])
+    world.service.templates = CampaignTemplates.from_dict({"templates": [TEMPLATE]})
+    world.clock.advance(minutes=2)
+    world.worker.run_once()
+    assert world.jobs(cid)[1].status == "ACCEPTED"
 
 
 # --- worker ----------------------------------------------------------------------------------

@@ -20,6 +20,7 @@ from app.integrations.whatsapp_client import SendOutcome, WhatsAppClient
 from app.models import Campaign, CampaignRecipient, Notification
 from app.services.audit import transition, utcnow
 from app.services.campaign_service import UNFINISHED, CampaignService, country_code
+from app.services.campaign_templates import TemplatesUnavailable
 from app.services.phone import last4
 from app.services.status_service import MARKETING_STOPPED_CODE, record_marketing_opt_out
 
@@ -141,10 +142,15 @@ class CampaignSender:
             if now >= job.expires_at:
                 transition(s, job, Status.EXPIRED, now, "too late to send")
                 return
-            template = self._campaigns.templates.get(c.template_name, c.template_language)
+            try:
+                template = self._campaigns.templates.get(c.template_name, c.template_language)
+            except TemplatesUnavailable as exc:
+                job.next_attempt_at = now + timedelta(minutes=1)
+                transition(s, job, Status.PENDING, now, str(exc))
+                return
             if template is None:
-                transition(s, job, Status.PENDING, now, "template is no longer configured")
-                self._pause_campaign(s, c.id, "its template is not in the campaign templates file", now)
+                transition(s, job, Status.PENDING, now, "template is no longer approved")
+                self._pause_campaign(s, c.id, "its template is not an approved campaign template", now)
                 return
             check = self._campaigns.eligibility.check(s, job.user_id)
             reason = check.skip_reason

@@ -4,6 +4,7 @@ from functools import lru_cache
 from app.config import get_settings
 from app.database import glixify_engine, session_factory
 from app.integrations.glixify_directory import GlixifyDirectory
+from app.integrations.meta_templates import MetaTemplates
 from app.integrations.user_directory import UserDirectory
 from app.integrations.whatsapp_client import WhatsAppClient
 from app.services.alert_processor import AlertProcessor
@@ -45,8 +46,11 @@ def status_service() -> StatusService:
 
 
 @lru_cache
-def campaign_templates() -> CampaignTemplates:
-    return CampaignTemplates.from_file(get_settings().campaign_templates_file)
+def campaign_templates() -> CampaignTemplates | MetaTemplates:
+    settings = get_settings()
+    if settings.can_read_meta_templates:
+        return MetaTemplates(settings)
+    return CampaignTemplates.from_file(settings.campaign_templates_file)
 
 
 @lru_cache
